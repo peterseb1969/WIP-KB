@@ -3,6 +3,17 @@
 Human-readable evolution (one entry per logical change, not per commit). Older work
 than 2026-06-21 is in git history and DESIGN.md's Phase notes.
 
+## 2026-12-02 — Every finding gets a disposition (playbook)
+
+- **Docs (playbook):**
+  - the response template gains an optional "Findings outside scope" section after
+    "Verified vs not";
+  - `/wip-case implement` gains a step, "Dispose of every finding", before push and
+    record: each finding the change did not fix ends in `fixed <hash>`, `CASE-<n>`,
+    `question` or `low`;
+  - the implement response ends with a "Findings" section ("none" if there were none).
+  - Text only: `kb-write.py` does not check for the section.
+
 ## 2026-11-15 — The start page says what failed, and re-checks a refused key (CASE-1309)
 
 - **Changed (UI):** a refused key (401/403) names the key (`app-wip-kb`) and the
