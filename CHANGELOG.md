@@ -3,6 +3,37 @@
 Human-readable evolution (one entry per logical change, not per commit). Older work
 than 2026-06-21 is in git history and DESIGN.md's Phase notes.
 
+## 2026-12-04 — The client cache is never missing, partial or another instance's (CASE-1563)
+
+- **Fixed (client 5.8.1):** the runner refreshed the cache with `rm -rf` and then
+  rewrote it file by file, so a concurrent `kbc` call could find no runner (exit 127)
+  or a partial bundle (exit 1).
+- **Changed (client layout):**
+  - each bundle has its own directory, `~/.cache/wip-kb-client.d/<digest>/`, written
+    under a temporary name and renamed into place;
+  - each call runs the bundle its own instance serves, so two sessions on different
+    instances no longer swap the client under each other or refetch on every call;
+  - `~/.cache/wip-kb-client` is a symlink to the newest bundle, replaced in one rename,
+    so the `kbc` shim and the playbook path keep working;
+  - a cache in the old layout is moved over on the first call;
+  - the five newest bundles are kept, and older ones go after an hour.
+- **Changed:** `install.sh` fetches only the runner and runs it with `--refresh`, so
+  the layout lives in one place.
+- **Changed (kbc shim 2):** the shim runs the newest runner on the machine that keeps
+  the per-digest layout, so an instance not yet redeployed (serving the old runner)
+  cannot put the old in-place refresh back. An auto-generated shim from before is
+  upgraded on the next call; a shim an operator wrote is left alone. The runner also
+  re-points the cache link away from an old-style bundle, for callers that run
+  `~/.cache/wip-kb-client/kb-client.sh` directly.
+- **Fixed:** the manifest, bundle and runner fetches retry twice on a timeout, a 5xx
+  or a refused connection, so one slow answer is no longer an exit 2.
+- **Tests:** `kb-client/test_refresh_atomic.py`, offline through `file://`. It covers:
+  - migration of an old-layout cache;
+  - 48 concurrent calls against two instances while one deploys;
+  - install.sh through `--refresh`.
+
+  It fails on the previous runner.
+
 ## 2026-12-04 — Taking over a recently lapsed claim needs --takeover (CASE-1561)
 
 - **Changed (gateway):** `POST /claims/:n/:kind` refuses an acquire with 409,

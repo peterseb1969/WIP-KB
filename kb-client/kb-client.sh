@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# kb-client-layout: per-digest  (the kbc shim looks for this line; keep it)
 # kb-client.sh (CASE-437/440) — fetch/refresh the version-matched KB client served
 # by the running KB instance, then run one of its scripts.
 #
@@ -142,61 +143,134 @@ moved_hint() {
 }
 
 
-# Refetch the cached client when the instance's bundle_digest differs. bundle_digest
-# is a sha256 over the served file contents, auto-derived at serve time (CASE-437) —
-# it changes whenever ANY served file changes, with no hand-maintained version to
-# drift. schema_version still guards WRITE-refuse (the served scripts' handshake);
-# bundle_digest is the fetch-currency signal. Fallback to client_version for an
-# instance that hasn't deployed the auto-derived manifest yet.
-want="$(curl -fsSk -m 15 -H "X-API-Key: $KEY" "$BASE/manifest" \
+# The instance's bundle_digest: a sha256 over the served file contents, derived at
+# serve time, so it changes whenever any served file changes. schema_version still
+# guards writes (the served scripts' handshake); bundle_digest says which bundle this
+# instance serves. An instance without the derived manifest gives client_version.
+# Each fetch retries twice on a transient failure (a timeout, a 5xx, a refused
+# connection), so one slow answer is not an exit 2.
+want="$(curl -fsSk -m 15 --retry 2 --retry-delay 1 --retry-connrefused -H "X-API-Key: $KEY" "$BASE/manifest" \
         | python3 -c 'import sys,json; m=json.load(sys.stdin); print(m.get("bundle_digest") or m.get("client_version") or "none")')" \
   || { moved_hint "$BASE/manifest" "kb-client"; echo "kb-client: cannot reach manifest at $BASE/manifest" >&2; exit 2; }
-have="$(cat "$KBC/.bundle_digest" 2>/dev/null || echo none)"
-if [ "$want" != "$have" ]; then
-  tmp="$(mktemp)"
-  curl -fsSk -m 30 -H "X-API-Key: $KEY" "$BASE/download" -o "$tmp" \
-    || { moved_hint "$BASE/download" "kb-client"; echo "kb-client: download failed from $BASE/download" >&2; rm -f "$tmp"; exit 2; }
-  rm -rf "$KBC"; mkdir -p "$KBC"
-  python3 - "$tmp" "$KBC" "$want" <<'PY'
-import json, os, sys
-bundle, kbc, ver = sys.argv[1], sys.argv[2], sys.argv[3]
-d = json.load(open(bundle))
-for name, content in d["files"].items():
-    src = content if isinstance(content, str) else content.get("content", "")
-    path = os.path.join(kbc, name)
-    open(path, "w").write(src)
-    if name.endswith(".sh"):
-        os.chmod(path, 0o755)  # the runner is also called directly, not only through kbc
-open(os.path.join(kbc, ".bundle_digest"), "w").write(ver)  # refetch gate (bundle_digest; client_version fallback)
-PY
-  rm -f "$tmp"
-fi
 
-# kbc shim self-heal (CASE-536): the shim was install-time-only (CASE-510), but
-# the digest self-refresh updates the bundle WITHOUT re-running install.sh — so a
-# clone can hold a current bundle and no `kbc`, which is fatal now that the
-# scaffold commands emit `kbc`. Ensure it on every run: "have the client" ⟺
-# "have kbc". Missing/non-executable only — an operator-modified shim is left
-# alone. Byte-identical to the shim install.sh writes.
+# One directory per bundle, $KBC.d/<digest>/, and this call runs from the one its
+# instance serves. A bundle directory is written under a temporary name and renamed
+# into place, so it is complete whenever it exists; a call never sees a half-written
+# or deleted cache, and a session on another instance cannot swap the bundle this
+# call runs. $KBC itself is a symlink to the bundle fetched last, for the kbc shim
+# and for readers of $KBC/case-workflow.md; it is replaced with one rename.
+ROOT="$KBC.d"
+DIR="$ROOT/$(printf '%s' "$want" | tr -c 'A-Za-z0-9._-' '_')"
+tmp=""
+if [ ! -f "$DIR/.bundle_digest" ]; then
+  tmp="$(mktemp)"
+  curl -fsSk -m 30 --retry 2 --retry-delay 1 --retry-connrefused -H "X-API-Key: $KEY" "$BASE/download" -o "$tmp" \
+    || { moved_hint "$BASE/download" "kb-client"; echo "kb-client: download failed from $BASE/download" >&2; rm -f "$tmp"; exit 2; }
+fi
+# Place the bundle when it was fetched, and point $KBC at it when it does not yet
+# point at a bundle (first run, the cache from before this layout, a removed link) or
+# points at one whose runner predates this layout: callers that run
+# $KBC/kb-client.sh directly, not through the kbc shim, then get this runner too.
+if [ -n "$tmp" ] || [ ! -L "$KBC" ] || [ ! -f "$KBC/.bundle_digest" ] \
+   || ! grep -q 'kb-client-layout: per-digest' "$KBC/kb-client.sh" 2>/dev/null; then
+  python3 - "$tmp" "$ROOT" "$DIR" "$KBC" "$want" <<'PY'
+import json, os, shutil, sys, tempfile, time
+bundle, root, target, link, ver = sys.argv[1:6]
+os.makedirs(root, exist_ok=True)
+if bundle:
+    d = json.load(open(bundle))
+    # Write the bundle under a temporary name beside its final place, then rename it.
+    staging = tempfile.mkdtemp(prefix=".tmp-", dir=root)
+    for name, content in d["files"].items():
+        src = content if isinstance(content, str) else content.get("content", "")
+        path = os.path.join(staging, name)
+        with open(path, "w") as f:
+            f.write(src)
+        if name.endswith(".sh"):
+            os.chmod(path, 0o755)  # the runner is also called directly, not only through kbc
+    with open(os.path.join(staging, ".bundle_digest"), "w") as f:
+        f.write(ver)
+    os.chmod(staging, 0o755)
+    try:
+        os.rename(staging, target)
+    except OSError:
+        # A concurrent refresh put the same bundle in place first; it is complete.
+        shutil.rmtree(staging, ignore_errors=True)
+# Point $KBC at it: a new symlink renamed over the old one, one atomic step. A cache
+# from before this layout (a real directory) is moved aside once and removed.
+if os.path.isdir(link) and not os.path.islink(link):
+    aside = f"{link}.old-{os.getpid()}"
+    os.rename(link, aside)
+    shutil.rmtree(aside, ignore_errors=True)
+tmp_link = f"{link}.link-{os.getpid()}"
+os.symlink(target, tmp_link)
+os.replace(tmp_link, link)
+# Keep the five newest bundles; older ones go once nothing could still be starting
+# from them (an hour), and so do staging directories a killed refresh left behind.
+# Other refreshes rename and remove entries concurrently, so one listed here may be
+# gone a moment later: such an entry is skipped, never an error.
+now = time.time()
+def mtime(p):
+    try:
+        return os.path.getmtime(p)
+    except OSError:
+        return None
+entries = [(p, m) for p in (os.path.join(root, n) for n in os.listdir(root)) if (m := mtime(p)) is not None]
+entries.sort(key=lambda e: e[1], reverse=True)
+keep = [p for p, _ in entries if not os.path.basename(p).startswith(".")][:5]
+for p, m in entries:
+    if p == target or p in keep:
+        continue
+    if now - m > 3600:
+        shutil.rmtree(p, ignore_errors=True)
+PY
+fi
+[ -z "$tmp" ] || rm -f "$tmp"
+[ -f "$DIR/.bundle_digest" ] || { echo "kb-client: the bundle for $want is not in $DIR after fetching it" >&2; exit 2; }
+
+# install.sh runs this runner once with --refresh: fetch and place the bundle, and
+# restore the shim below, without running a script.
+REFRESH_ONLY=0
+if [ "${1:-}" = "--refresh" ]; then REFRESH_ONLY=1; shift; fi
+
+# kbc shim self-heal: the digest self-refresh updates the bundle without re-running
+# install.sh, so a clone can hold a current bundle and no `kbc`. Ensure it on every
+# run: "have the client" means "have kbc". Written when missing or not executable,
+# and rewritten when it is an auto-generated shim from before kbc-shim 2. A shim an
+# operator changed (no "Auto-generated by" line) is left alone. Byte-identical to
+# the shim install.sh writes (test_refresh_atomic.py checks it).
+#
+# kbc-shim 2 runs the newest runner on this machine that keeps one cache directory
+# per bundle (it carries the kb-client-layout marker). An instance not redeployed yet
+# serves a runner from before that layout, which would replace the cache with rm -rf
+# and rewrite it in place; through the shim, it never runs. The marked runner still
+# runs the scripts that instance serves.
 BIN="${KBC_BIN_DIR:-$HOME/.local/bin}"
-if [ ! -x "$BIN/kbc" ]; then
+if [ ! -x "$BIN/kbc" ] || { grep -q 'Auto-generated by' "$BIN/kbc" && ! grep -q 'kbc-shim 2' "$BIN/kbc"; }; then
   mkdir -p "$BIN"
-  cat > "$BIN/kbc" <<'SHIM'
+  cat > "$BIN/kbc.tmp.$$" <<'SHIM'
 #!/bin/sh
-# kbc — stable entrypoint for the served KB client (CASE-510). Auto-generated by
-# the kb-client installer/runner; safe to delete (any install or kb-client.sh run
-# restores it). A wrapper (not a symlink) so kb-client.sh resolves its siblings +
-# .claude/kb.json by the cache path and the caller's cwd. Honors KB_CLIENT_CACHE.
-exec bash "${KB_CLIENT_CACHE:-$HOME/.cache/wip-kb-client}/kb-client.sh" "$@"
+# kbc — stable entrypoint for the served KB client. Auto-generated by the kb-client
+# installer/runner; safe to delete (any install or kb-client.sh run restores it).
+# kbc-shim 2: runs the newest runner on this machine that keeps one cache directory
+# per bundle (marked kb-client-layout: per-digest), else the one the cache link
+# points at. Honors KB_CLIENT_CACHE.
+C="${KB_CLIENT_CACHE:-$HOME/.cache/wip-kb-client}"
+R="$(ls -t "$C.d"/*/kb-client.sh 2>/dev/null | while IFS= read -r f; do
+  if grep -q 'kb-client-layout: per-digest' "$f"; then printf '%s' "$f"; break; fi
+done)"
+exec bash "${R:-$C/kb-client.sh}" "$@"
 SHIM
-  chmod +x "$BIN/kbc"
-  echo "kb-client: kbc shim restored -> $BIN/kbc" >&2
+  chmod +x "$BIN/kbc.tmp.$$"
+  mv -f "$BIN/kbc.tmp.$$" "$BIN/kbc"
+  echo "kb-client: kbc shim written -> $BIN/kbc" >&2
   case ":$PATH:" in
     *":$BIN:"*) : ;;
     *) echo "kb-client: NOTE $BIN is not on PATH — add it so 'kbc' resolves: export PATH=\"\$HOME/.local/bin:\$PATH\"" >&2 ;;
   esac
 fi
 
+if [ "$REFRESH_ONLY" = 1 ]; then echo "$DIR"; exit 0; fi
 [ "$#" -ge 1 ] || { echo "usage: kb-client.sh <script.py> [args...]" >&2; exit 2; }
 script="$1"; shift
-exec env PYTHONPATH="$KBC${PYTHONPATH:+:$PYTHONPATH}" python3 "$KBC/$script" "$@"
+exec env PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 "$DIR/$script" "$@"
