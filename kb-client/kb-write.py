@@ -15,7 +15,7 @@ Usage:
     kb-write.py <TYPE> <file.md>             # frontmatter -> data, body -> data.body
     kb-write.py <TYPE> -                     # read the markdown doc from stdin
     kb-write.py <TYPE> --json '{"title":…}'  # raw data object instead of a file
-    kb-write.py CLAIM acquire|renew|park|release <case> <kind> [--note …] [--holder ID]
+    kb-write.py CLAIM acquire|renew|park|release <case> <kind> [--note …] [--holder ID] [--takeover]
                                              # claim a case for a kind of work
   options:
     --field k=v        add/override a data field (repeatable; light type coercion)
@@ -1230,7 +1230,10 @@ def cmd_claim(args: argparse.Namespace) -> int:
     `CLAIM acquire|renew|park|release <case> <kind>`. The holder is this session
     (.claude/.session-id), or --holder for a task runner. An acquire the case's
     claim rules refuse exits 1 and names who holds it; the refused claim is
-    recorded as released. acquire on one's own parked claim resumes it."""
+    recorded as released. An acquire over another holder's claim whose lease ran
+    out less than a day ago exits 1 too, writing nothing: that holder may still be
+    working. --takeover with a --note saying why acquires anyway, and the lapsed
+    claim is released. acquire on one's own parked claim resumes it."""
     action, case, kind = args.file, args.source, args.target
     if action not in CLAIM_ACTIONS or not case or not kind:
         print(f"ERROR: usage: kb-write.py CLAIM {'|'.join(CLAIM_ACTIONS)} <case> <kind> "
@@ -1246,7 +1249,15 @@ def cmd_claim(args: argparse.Namespace) -> int:
         print(f"ERROR: no holder: {SESSION_SENTINEL} holds no session ID and --holder is not set",
               file=sys.stderr)
         return 2
-    body = {"action": action, "holder": holder, **({"note": args.note} if args.note else {})}
+    if args.takeover and action != "acquire":
+        print("ERROR: usage: --takeover applies to CLAIM acquire only", file=sys.stderr)
+        return 2
+    if args.takeover and not (args.note or "").strip():
+        print("ERROR: usage: --takeover needs --note saying why the holder is not still working",
+              file=sys.stderr)
+        return 2
+    body = {"action": action, "holder": holder, **({"note": args.note} if args.note else {}),
+            **({"takeover": True} if args.takeover else {})}
     path = f"/claims/{n}/{kind}" + (f"?namespace={args.namespace}" if args.namespace else "")
     result = gw_post(path, body)
     if args.format == "json":
@@ -1277,6 +1288,9 @@ def main() -> int:
     ap.add_argument("--holder", help="CLAIM only: who holds the claim (default: this session, "
                                      "from .claude/.session-id); a task runner passes its task id")
     ap.add_argument("--note", help="CLAIM only: a note on the claim (e.g. why it is parked)")
+    ap.add_argument("--takeover", action="store_true",
+                    help="CLAIM acquire only: take over a case whose earlier holder's lease ran out "
+                         "less than a day ago (refused without it); needs --note saying why")
     ap.add_argument("--field", action="append", help="add/override a data field k=v (repeatable)")
     ap.add_argument("--edge", action="append", help="edge intent TYPE:target_type:target_key (repeatable)")
     ap.add_argument("--metadata", help="JSON object merged into the write metadata")

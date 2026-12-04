@@ -28,7 +28,7 @@ import { identityValue } from './lib/identity-value.js'
 import { applyHistory, sqlAnswersOwner, sqlOwnerAnswer, sqlQuestions, summariseThread, type ThreadEntry } from './lib/case-thread.js'
 import { resolveWipKey } from './lib/wip-key.js'
 import { MATCH_PAGE_SIZE, describeMatch, matchFilters, resolveMatch, validateMatch } from './lib/patch-match.js'
-import { holds, leaseUntil, sqlHolds, sqlLapsed, verdict, type Claim, type ClaimRule } from './lib/claims.js'
+import { holds, lapsedBlockers, leaseUntil, sqlHolds, sqlLapsed, staleLapsed, verdict, type Claim, type ClaimRule } from './lib/claims.js'
 
 const WIP_BASE = (process.env.WIP_BASE_URL || 'https://wip-kb.local').replace(/\/$/, '')
 // The gateway's default namespace is the KB corpus (cases, decisions, …).
@@ -1529,6 +1529,14 @@ function claimView(c: Claim, now: Date): AnyObj {
     expired: c.state === 'active' && !holds(c, now),
   }
 }
+/** "<holder>'s <kind> claim lapsed at <time> (<m> min ago, never released)", for each. */
+function lapsedReason(lapsed: Claim[], now: Date): string {
+  return lapsed.map((c) => {
+    const at = c.lease_until || c.since
+    const mins = Math.max(0, Math.round((now.getTime() - Date.parse(at)) / 60_000))
+    return `${c.holder}'s ${c.claim_kind} claim lapsed at ${at} (${mins} min ago, never released)`
+  }).join('; ')
+}
 function shownClaims(claims: Claim[], now: Date): AnyObj[] {
   return claims.filter((c) => c.state !== 'released').map((c) => claimView(c, now))
 }
@@ -1609,10 +1617,17 @@ router.get('/claims', async (req, res) => {
   }
 })
 
-// POST /claims/:n/:kind  { action: acquire|renew|park|release, holder, note? }
+// POST /claims/:n/:kind  { action: acquire|renew|park|release, holder, note?, takeover? }
 //   acquire — hold the case (or resume one's own parked claim). Refused with 409
 //             naming the holder(s) when the kind's rule does not allow it; the
-//             refused claim is recorded as released.
+//             refused claim is recorded as released. Also refused with 409
+//             (error_code lapsed_claim, nothing written) when another holder's
+//             claim of this kind, or of a kind either rule excludes, lapsed less
+//             than TAKEOVER_WINDOW_MS ago: that holder may still be working.
+//             takeover: true with a note acquires anyway; the lapsed claims are
+//             released, each noting who took over and why. A successful acquire
+//             also releases other holders' claims that lapsed longer ago (no
+//             takeover needed), so none stays listed as lapsed beside it.
 //   renew   — extend an active claim's lease.
 //   park    — keep holding with no lease (waiting on a decision).
 //   release — stop holding (done, failed, abandoned).
@@ -1631,6 +1646,9 @@ router.post('/claims/:n/:kind', async (req, res) => {
   const holder = typeof b.holder === 'string' ? b.holder.trim() : ''
   if (!holder) return res.status(422).json({ error: 'holder is required (a session or task id)' })
   const note = typeof b.note === 'string' && b.note.trim() ? b.note.trim() : undefined
+  const takeover = b.takeover === true
+  if (takeover && action !== 'acquire') return res.status(422).json({ error: 'takeover applies to acquire only' })
+  if (takeover && !note) return res.status(422).json({ error: 'takeover needs a note saying why the holder is not still working' })
   try {
     if (!(await resolveCase(n, ns, key))) return res.status(404).json({ error: `CASE-${n} not found in ${ns}` })
     // One change at a time per case: see withCaseLock.
@@ -1643,9 +1661,24 @@ router.post('/claims/:n/:kind', async (req, res) => {
       if (action === 'acquire') {
         // Holding already (active or parked): keep the original since, so a renewed or
         // resumed claim keeps its place in the order.
-        const since = own && holds(own, now) ? own.since : now.toISOString()
+        const holding = !!own && holds(own, now)
+        const since = holding ? own.since : now.toISOString()
+        // Another holder's recently lapsed claim: refused before anything is written,
+        // unless the caller says it is a takeover and why.
+        const lapsed = holding ? [] : lapsedBlockers(kind, holder, claims, rules, now)
+        if (lapsed.length && !takeover) {
+          return res.status(409).json({
+            error: `CASE-${n} not claimed for ${kind}: ${lapsedReason(lapsed, now)}. `
+              + 'The holder may still be working; ask them before taking over. To take over, '
+              + 'acquire again with takeover and a note saying why (kb-write.py: --takeover --note "<why>").',
+            error_code: 'lapsed_claim',
+            holders: lapsed.map((c) => claimView(c, now)),
+          })
+        }
+        const takenOver = lapsed.map((c) => c.holder).join(', ')
+        const myNote = lapsed.length ? `takeover of ${takenOver}: ${note}` : note
         await writeClaim({ ...base, state: 'active', since, lease_until: leaseUntil(kind, rules, now),
-          ...(note ? { note } : {}) }, ns, key)
+          ...(myNote ? { note: myNote } : {}) }, ns, key)
         const after = await readClaims([n], ns, key)
         const mine = after.find((c) => c.claim_kind === kind && c.holder === holder)
         if (!mine) throw new WipError(502, `claim for ${holder} not readable after writing it`)
@@ -1659,11 +1692,29 @@ router.post('/claims/:n/:kind', async (req, res) => {
             holders: v.blockers.map((c) => claimView(c, now)),
           })
         }
+        // The acquire stands. A takeover releases the recently lapsed claims it overrode;
+        // lapsed claims older than the window, which needed no takeover, are released
+        // too, so no lapsed claim stays listed beside the one that succeeded it.
+        const stale = holding ? [] : staleLapsed(kind, holder, claims, rules, now)
+        if (lapsed.length || stale.length) {
+          for (const c of lapsed) {
+            await writeClaim({ case_number: n, claim_kind: c.claim_kind, holder: c.holder, state: 'released',
+              since: c.since, note: `taken over by ${holder}: ${note}` }, ns, key)
+          }
+          for (const c of stale) {
+            await writeClaim({ case_number: n, claim_kind: c.claim_kind, holder: c.holder, state: 'released',
+              since: c.since, note: `taken over by ${holder}: the lease ran out more than 24 hours earlier` }, ns, key)
+          }
+          const final = await readClaims([n], ns, key)
+          return res.json({ case_number: n, claim: claimView({ ...mine }, now), claims: shownClaims(final, now) })
+        }
         return res.json({ case_number: n, claim: claimView({ ...mine }, now), claims: shownClaims(after, now) })
       }
 
       if (!own || own.state === 'released') {
-        return res.status(404).json({ error: `${holder} holds no ${kind} claim on CASE-${n}` })
+        // A claim another session took over says so, so its old holder learns who has the case.
+        const takenOver = own?.note?.startsWith('taken over by ') ? ` (${own.note})` : ''
+        return res.status(404).json({ error: `${holder} holds no ${kind} claim on CASE-${n}${takenOver}` })
       }
       if (action === 'renew') {
         if (own.state !== 'active') return res.status(409).json({ error: `the claim is ${own.state}; only an active claim is renewed` })

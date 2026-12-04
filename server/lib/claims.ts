@@ -4,7 +4,10 @@
 //
 // A claim HOLDS the case while it is parked (no lease: work waiting on a decision)
 // or active with a lease that has not run out. Released and expired claims hold
-// nothing; they stay as history.
+// nothing; they stay as history. An expired (lapsed) claim of another holder still
+// guards the case for a while: taking the case over within TAKEOVER_WINDOW_MS of the
+// lapse needs an explicit takeover (lapsedBlockers), since its holder may still be
+// working.
 //
 // Whether a claim may hold is decided by the CLAIM_RULE of its kind: at most
 // max_holders claims of one kind at once, and no claim together with a holding
@@ -111,6 +114,52 @@ export function verdict(mine: Claim, claims: Claim[], rules: ClaimRule[], now: D
     }
   }
   return { ok: true }
+}
+
+/**
+ * How long after another holder's lease ran out an acquire still needs an explicit
+ * takeover. A lapsed lease does not mean its holder stopped: a session deep in a
+ * long test run or a rebase outlives its lease and pushes later. A fixed span, not a
+ * calendar day, so it does not depend on whose timezone the day is read in.
+ */
+export const TAKEOVER_WINDOW_MS = 24 * 60 * 60_000
+
+/** When a lapsed claim stopped holding: its lease end, or its since when it has none. */
+function lapsedAt(c: Claim): number {
+  return Date.parse(c.lease_until || c.since)
+}
+
+/**
+ * The claims of other holders that `holder` would take over by acquiring `kind` at
+ * `now`: active claims whose lease ran out less than `windowMs` ago without a
+ * release, of the same kind or of a kind either one's rule excludes. Earliest lapse
+ * first. An empty list means the acquire needs no takeover. A holder's own lapsed
+ * claim is never in it: acquiring again resumes it.
+ */
+export function lapsedBlockers(kind: string, holder: string, claims: Claim[], rules: ClaimRule[], now: Date,
+  windowMs = TAKEOVER_WINDOW_MS): Claim[] {
+  return lapsedOf(kind, holder, claims, rules, now)
+    .filter((c) => now.getTime() - lapsedAt(c) < windowMs)
+}
+
+/**
+ * The lapsed claims of other holders, of `kind` or a kind it excludes, that lapsed
+ * `windowMs` ago or longer. They need no takeover, but nothing released them: a
+ * successful acquire releases them, as a takeover releases the recent ones, so a
+ * stale claim does not stay listed as lapsed beside its successor.
+ */
+export function staleLapsed(kind: string, holder: string, claims: Claim[], rules: ClaimRule[], now: Date,
+  windowMs = TAKEOVER_WINDOW_MS): Claim[] {
+  return lapsedOf(kind, holder, claims, rules, now)
+    .filter((c) => now.getTime() - lapsedAt(c) >= windowMs)
+}
+
+/** Other holders' active claims past their lease, of `kind` or a kind it excludes; earliest lapse first. */
+function lapsedOf(kind: string, holder: string, claims: Claim[], rules: ClaimRule[], now: Date): Claim[] {
+  return claims
+    .filter((c) => c.holder !== holder && c.state === 'active' && !holds(c, now)
+      && (c.claim_kind === kind || excludesEachOther(c.claim_kind, kind, rules)))
+    .sort((a, b) => lapsedAt(a) - lapsedAt(b))
 }
 
 /** The lease end for a claim acquired or renewed at `now`. */

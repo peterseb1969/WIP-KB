@@ -240,6 +240,14 @@ kbc kb-write.py CLAIM release <n> <kind>   # when done, failed or abandoned
   - **Someone holds it:** exit 1 with `cannot be claimed for <kind>: <kind> is held by
     <holder> …`. That message, and only that one, means the case is taken. Do not work
     around it: ask the holder, or wait.
+  - **Someone's lease ran out less than a day ago:** exit 1 with `not claimed for
+    <kind>: <holder>'s <kind> claim lapsed at <time> …`. Nothing was written. A lapsed
+    lease does not mean its holder stopped: a session in a long test run or a rebase
+    outlives its lease and pushes later. Ask the holder, or Peter, whether they are
+    still working. Only when they are not, take over:
+    `CLAIM acquire <n> <kind> --takeover --note "<why: who confirmed they stopped>"`.
+    The note is recorded on your claim as `takeover of <holder>: <why>`, and the
+    lapsed claim is released with `taken over by <you>: <why>`.
   - **Any other exit 1 is a different refusal**, not "someone holds it": the case does
     not exist, you hold no such claim (renew, park, release), the lease ran out (renew),
     the key is refused, the kind is unknown. Read the message and fix that.
@@ -250,7 +258,10 @@ kbc kb-write.py CLAIM release <n> <kind>   # when done, failed or abandoned
   - **Exit 2 before any request** (`ERROR: usage …`, `ERROR: no holder …`): nothing was
     sent; fix the command.
 - An **active** claim has a lease, set by its kind's `CLAIM_RULE`. Renew on long work;
-  an unrenewed lease runs out and the case is free. The rules in force on the canonical
+  an unrenewed lease runs out and the case stops being held. For 24 hours after that,
+  another session's acquire of the same kind, or of a kind it excludes, is refused
+  unless it is a `--takeover` (above). After 24 hours the case is free: the next
+  acquire succeeds and releases the lapsed claim. The rules in force on the canonical
   KB (read them with `kbc case-fetch.py read CLAIM_RULE`, which is authoritative):
 
   | kind | lease | holders at once | excludes |

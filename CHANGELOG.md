@@ -3,6 +3,29 @@
 Human-readable evolution (one entry per logical change, not per commit). Older work
 than 2026-06-21 is in git history and DESIGN.md's Phase notes.
 
+## 2026-12-04 — Taking over a recently lapsed claim needs --takeover (CASE-1561)
+
+- **Changed (gateway):** `POST /claims/:n/:kind` refuses an acquire with 409,
+  `error_code: lapsed_claim`, when another holder's claim on the case lapsed less than
+  24 hours ago (an active claim whose lease ran out, never released). This applies to
+  a claim of the same kind, or of a kind either rule excludes. Nothing is written. The
+  error names each holder, when the lease ran out, and how to take over. A holder's
+  own lapsed claim does not count.
+- **Added (gateway):** `takeover: true` on an acquire, which needs a `note` (422
+  without one, or on any other action). The new claim's note reads `takeover of
+  <holder>: <note>`. The lapsed claims are released, each noting `taken over by
+  <holder>: <note>`. When the old holder later renews, parks or releases, the "holds no
+  claim" answer quotes that note, so it learns who took the case. An acquire also
+  releases other holders' claims of the same or an excluded kind that lapsed more
+  than 24 hours ago (no takeover needed), so none stays listed as lapsed.
+- **Added (client 5.8.0):** `kb-write.py CLAIM acquire <case> <kind> --takeover --note
+  "<why>"`. `--takeover` without a note, or on another action, exits 2 before any
+  request.
+- **Docs (playbook):** "Reading the outcome" gains the lapsed-claim refusal and how
+  to take over; the lease paragraph says what the 24 hours mean.
+- **Tests:** `server/lib/claims.test.ts` (`lapsedBlockers`: window, kinds, own
+  claim, states); `kb-client/test_claim_takeover.py`.
+
 ## 2026-12-02 — Every finding gets a disposition (playbook)
 
 - **Docs (playbook):**
