@@ -16,7 +16,7 @@ The distinctive v1 feature is **flag-for-YAC**: any doc can become a prompt for 
 
 WIP is the backend. This app is a frontend that maps the knowledgebase domain onto WIP's primitives (terminologies, templates, documents, edge types). If WIP doesn't expose what you need, **file a CASE for BE-YAC** — do not work around it.
 
-**Verify before asserting any factual claim.** Any factual claim a cheap check could falsify — a file's contents, a function's location, a date, a count, a previous case's content — must be checked, not asserted from memory. "I'm pretty sure" is fabrication if you haven't run the check. The pattern has been observed across BE-YAC and FRanC; it is agent-agnostic.
+**Verify before asserting any factual claim.** Any factual claim a cheap check could falsify — a file's contents, a function's location, a date, a count, a previous case's content — must be checked, not asserted from memory. "I'm pretty sure" is fabrication if you haven't run the check. Caveats count too: an inherited "couldn't verify this live" caveat is a claim about the environment when it was written, not now — check it before you repeat it. The pattern has been observed across BE-YAC and FRanC; it is agent-agnostic.
 
 - **Wake-up reading has a quality bar and a ceiling.** A wake-load reading must describe behavior that is **present, current, generally-scoped, and enforced**, with a **reconciliation path** for when reality moves. Five ways it drifts, each with its own fix — name the mode before choosing the fix:
   - **MISSING** — the reading isn't in the wake-load → add it.
@@ -178,7 +178,9 @@ Every WIP-consuming app must follow **offer-on-empty / use-on-exists** at runtim
 **Starting templates** are in `templates/bootstrap/`:
 - `bootstrap.server.ts.template` — `checkStatus()` and `runBootstrap()` library functions (post-rename term-relations API + BOOTSTRAP_RECORD writing already applied)
 - `bootstrap.routes.ts.template` — Express `GET /server-api/bootstrap/status` and `POST /server-api/bootstrap/run` (SSE streaming)
-- `BootstrapGate.tsx.template` — React component rendering the four states (checking / unreachable / needs-bootstrap / bootstrapping / error / ready)
+- `BootstrapGate.tsx.template` — React component rendering the gate states (checking / unreachable / needs-bootstrap / bootstrapping / error / ready)
+
+The app's own gate (`src/components/BootstrapGate.tsx`, statuses from `checkStatus()` in `server/lib/bootstrap.ts`) has grown past the template: it tells a refused key (WIP answered 401/403; re-checked with backoff for a few minutes, since a just-added app key can take that long to be accepted) apart from an unreachable WIP, a WIP error with its status, and a failed check in the KB server itself. It has no "incomplete bootstrap" state: a namespace that exists is used as-is.
 
 Read each template's header comment, fill in the TODOs (namespace = `kb`, app title), drop the `KB_BOOTSTRAP_RECORD` template into `server/seed/templates/` (here `11_KB_BOOTSTRAP_RECORD.json`; its value must match `BOOTSTRAP_RECORD_VALUE`), and you're done.
 
@@ -198,7 +200,7 @@ Required reads before writing any code:
 
 ### askBar — runtime Anthropic key
 
-The askBar agent resolves its Anthropic key in priority order: a key set at runtime via the admin config endpoint (`POST /server-api/config/anthropic-key`) → `ANTHROPIC_API_KEY_FILE` (0600, survives restart) → `ANTHROPIC_API_KEY` (frozen at process start). A UI/endpoint-set key **persists only if `ANTHROPIC_API_KEY_FILE` points at a writable, persistent mount** — otherwise it lives in process memory and a server restart (even a tsx hot-reload) silently drops it. Deploy requirement: declare `ANTHROPIC_API_KEY_FILE` in `apps/kb/wip-app.yaml` on a persistent mount. The key is a secret: never in a WIP document; the server returns only configured/source/last-4.
+The askBar agent resolves its Anthropic key in priority order: a key set at runtime via the admin config endpoint (`POST /server-api/config/anthropic-key`) → `ANTHROPIC_API_KEY_FILE` (0600, survives restart) → `ANTHROPIC_API_KEY` (frozen at process start). A UI/endpoint-set key **persists only if `ANTHROPIC_API_KEY_FILE` points at a writable, persistent mount** — otherwise it lives in process memory and a server restart (even a tsx hot-reload) silently drops it. Deploy requirement: declare `ANTHROPIC_API_KEY_FILE` in `apps/kb/wip-app.yaml` on a persistent mount. The config endpoint is admin-only (`requireAdmin()` at its mount in `server/index.ts`): the caller must be in an `ADMIN_GROUPS` group (default `wip-admins`), except in open dev mode — no OIDC issuer and no gateway identity header — where anyone may call it. The key is a secret: never in a WIP document; the server returns only configured/source/last-4.
 
 ---
 
@@ -296,6 +298,9 @@ After Phase 4: `/wip-improve`, `/wip-document`.
 - `/wip-report` — Capture fireside chat, running-log update, or session summary
 - `/wip-deploy redeploy|verify` — Redeploy this YAC's own source to the running dev install (or smoke-only). Install is BE-YAC's territory.
 - `/wip-case file|list|read|respond|comment|close|implement` — Cross-agent case management. **All KB reads/writes go through the served client — never a raw gateway curl:** `kbc kb-write.py <TYPE> …` (writes) / `kbc case-fetch.py …` (reads); the served playbook (`~/.cache/wip-kb-client/case-workflow.md`) is the version-matched source of truth for each verb. The gateway mints the `CASE-<n>` number + synonym and persists edges, but status-transition validity is enforced caller-side and a respond/close/implement is two writes (response doc + `CASE_RECORD --patch status=…`). Cases live in the KB, not on disk — never `Write` a case file with a hand-picked number; never reason about "the next number".
+- **Claim a case before you work on it.** `kbc kb-write.py CLAIM acquire <n> <kind>` (`respond`, `implement`, `fix`, `review`) before you start; a refusal that names a holder means the case is theirs — ask or wait, never work around it (one saying their claim lapsed too: take it over with `--takeover --note "<why>"` only once Peter confirms they stopped), while any other failure (a transport error, a key the KB refused) is reported as that, not as a claim. Renew on long work, park while you wait on a decision, release when you are done or stop. `kbc case-fetch.py case <n>` shows a case's claims first: check them before you pick a case. This holds however the work starts — through `/wip-case` or from a plain request to fix a case.
+
+**Rebase before you test, and again before you push.** When the implementation is done and before the full test run, `git pull --rebase` and resolve any conflict now. A test run on a stale base proves nothing about what you will push. Before the push, pull again: if anything came in that touches what you changed or tested, run those tests again; if nothing came in, push.
 
 ---
 
