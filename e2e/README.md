@@ -45,6 +45,12 @@ lacks it gets one from its owner:
 - **facets** — the search page's Severity facet lists only `CASE_SEVERITY` terms
   (older spellings are folded into the term they alias), worst first. Skipped on
   a corpus that does not have the vocabulary yet.
+- **bootstrapgate** — the start page's panels, each driven by answering the app's
+  own status call in the browser (nothing reaches WIP): a refused key names
+  `app-wip-kb` and recovers by its own re-check, a WIP error and the KB server's
+  own failure are not shown as "unreachable", a bootstrap that did not finish
+  offers to finish it (never clicked), and a namespace in use without its record
+  shows the server's reason and offers no resume.
 - **corpora** — with more than one knowledge base visible to the app: the
   switcher lists them all with the deployment's corpus first and moves between
   them, a deep link into another corpus opens its document, and that document is

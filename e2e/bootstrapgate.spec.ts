@@ -55,3 +55,25 @@ test("the KB server's own failure is not blamed on WIP", async ({ page }) => {
   await expect(page.getByText(/HTTP 500/)).toBeVisible()
   await expect(page.getByText('WIP is unreachable')).toHaveCount(0)
 })
+
+test('a bootstrap that did not finish offers to finish it, and nothing else is shown', async ({ page }) => {
+  await answerStatus(page, [{ status: 'incomplete' }])
+  await page.goto('')
+  await expect(page.getByText('Bootstrap did not finish')).toBeVisible()
+  // Offered, never clicked: a click would POST the bootstrap run.
+  await expect(page.getByRole('button', { name: 'Finish bootstrap' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Check Again' })).toBeVisible()
+  await expect(page.getByText('Namespace not found')).toHaveCount(0)
+})
+
+test('a namespace in use without its record shows why, and offers no resume', async ({ page }) => {
+  const message =
+    "The bootstrap of 'kb' did not finish (it has no bootstrap record), but 'kb' (12 documents) " +
+    'already holds data, so it is in use, not half-built.'
+  await answerStatus(page, [{ status: 'resume_blocked', message }])
+  await page.goto('')
+  await expect(page.getByText('Bootstrap did not finish, and the namespace is in use')).toBeVisible()
+  await expect(page.getByText(message)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Finish bootstrap' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /Bootstrap/ })).toHaveCount(0)
+})
