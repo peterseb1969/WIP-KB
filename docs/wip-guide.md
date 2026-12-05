@@ -62,7 +62,7 @@ wip-toolkit status --integrity   # adds the heavy referential-integrity scan
 
 | Target | Use it for |
 |---|---|
-| `compose` | production-style local install, podman-compose / docker-compose under the hood (the default) |
+| `compose` | production-style local install, podman-compose under the hood (the default) |
 | `dev` | hot-reload local development, with optional `--app-source NAME=PATH` to bind-mount one app from a checkout |
 | `k8s` | Kubernetes manifests via the same deployer spec |
 
@@ -94,7 +94,7 @@ It prints each service's image, and in SOURCE the rule that decided its tag:
 |---|---|
 | `pin` | a per-service tag: `--image-tag NAME=TAG`, `add-app --tag` or `app-deploy --tag` |
 | `base` | the install-wide `--tag` |
-| `manifest` | the tag in the component's or app's manifest (used when no `--tag` is set) |
+| `manifest` | the tag in the manifest: an app's pin always (apps are tagged in their own repos); a component's only when no `--tag` is set |
 | `latest` | nothing set a tag |
 | `upstream` | an infrastructure image's own version (mongo, postgres, dex…); the install-wide tag never changes it |
 | `source` | dev target only: built locally as `<name>:dev`; no tag applies |
@@ -153,7 +153,7 @@ wip-deploy install \
 
 What you should know:
 
-- TLS is self-signed (Caddy generates and rotates the cert in `<data-dir>/caddy/`). Browsers will prompt you to accept the cert once.
+- TLS is self-signed (Caddy generates and rotates the cert in its own data volume, `<install>_wip-caddy-data` — §5.1). Browsers will prompt you to accept the cert once.
 - Random secrets are generated and stored in the secrets backend (default file backend at `~/.wip-deploy/<install-name>/secrets/`, mode `0600`, directory mode `0700`).
 - A single starter API key is created. You can promote it to per-service keys later (see §4 *Authentication*).
 
@@ -306,6 +306,7 @@ for their grants. Records have two authors:
 | Changed through the API | No — 409, `error_code: managed_by_deployer`; change them with wip-deploy | Yes |
 | Plaintext kept by | The install's secret backend; the app gets it as `WIP_API_KEY` | Nobody: shown once at creation |
 | After a MongoDB wipe or restore | Re-imported by the Registry at its next start (and every 10 s) | Gone unless restored from a backup |
+| Access on a listed namespace | The grants the file declares: an entry with `grants` (`{}` included, which every key the deployer derives carries) reads each listed namespace it gives no higher level; an entry without `grants`, as a spec key that declares none is rendered, imports none, its grants then stay under the API, and its listed namespaces give it nothing until one is made | Its grant there only: the `namespaces` list is a scope and gives nothing. Creating the key writes a grant on each listed namespace (`grant_permission`, else `read`); the access ends with the grant — revoked, purged by a namespace deletion, or written orphaned by a restore |
 | Use case | App keys, standing agent and service keys | Apps wip-deploy does not manage, temporary keys |
 
 **Only the Registry reads the key file.** The deployer renders it into a
@@ -340,14 +341,31 @@ wip-deploy install --target dev \
 For each declared key the deployer generates a random plaintext into the
 install's secret backend (`~/.wip-deploy/<name>/secrets/<key>-api-key`,
 stable across re-applies) and renders it into the key file. `namespaces` is
-the key's read scope; `grants` gives per-namespace `read`/`write`/`admin`
-and must stay within `namespaces`. A key that declares `grants` has them
-owned by the file: the API refuses to change them. A key without `grants`
-keeps Registry grants you set through the API. Because the Registry
-re-imports the file at every start, a spec-declared key keeps working, at
-full declared scope, after any Mongo rebuild (redeploy with a fresh volume,
-`nuke --remove-data`, or the wipe-and-restore remediation ritual). Console
-keys die in exactly those events unless a system backup restores them (§5.7). The
+the namespaces the key may act in; `grants` gives per-namespace
+`read`/`write`/`admin` and must stay within `namespaces`. Whether a key
+declares `grants` decides who owns its grants:
+
+- **Declared** (`{}` included): the file owns them. The key reads each of
+  `namespaces` and holds the declared levels; the API refuses every grant
+  change for the key, on any namespace (`managed_by_deployer`). A grant
+  made through the API before the key declared `grants` is replaced at the
+  next import, or removed when it is on a namespace the file does not
+  declare.
+- **Not declared**: the key is rendered without `grants`, and its grants
+  stay under the API. The file grants it nothing, not even read on its
+  `namespaces`: give it access with `create_grant` / `POST
+  /api/registry/namespaces/{ns}/grants`, or declare `grants` (`{}` for read
+  on each of `namespaces`).
+
+The keys the deployer derives (an app's key, the canary, the app edge's)
+always declare theirs. Because the Registry
+re-imports the file at every start, a spec-declared key and the grants it
+declares come back after any Mongo rebuild (redeploy with a fresh volume,
+`nuke --remove-data`, or the wipe-and-restore remediation ritual). A key
+that declares no `grants` comes back without access: its grants were made
+through the API and go with the database, unless a system backup restores
+them. Console keys die in exactly those events unless a system backup
+restores them (§5.7). The
 declaration persists in the install's state: plain `redeploy`/`rebuild`
 keep it.
 
@@ -392,7 +410,10 @@ curl -k -H "X-API-Key: <admin-key>" https://<host>:8443/api/registry/api-keys
 # Get a single key
 curl -k -H "X-API-Key: <admin-key>" https://<host>:8443/api/registry/api-keys/my-app
 
-# Update metadata (PATCH; only fields you include change)
+# Update metadata (PATCH). A field left out, or sent as null, is unchanged —
+# except expires_at: null removes the expiry (the key never expires). An
+# expiry already past is refused (422, error_code validation_failed) and the
+# key is left as it was.
 curl -k -X PATCH https://<host>:8443/api/registry/api-keys/my-app \
   -H "X-API-Key: <admin-key>" \
   -H "Content-Type: application/json" \
@@ -403,15 +424,15 @@ curl -k -X DELETE https://<host>:8443/api/registry/api-keys/my-app \
   -H "X-API-Key: <admin-key>"
 ```
 
-Other services discover key changes via the Registry's `/api/registry/api-keys/sync` endpoint, polled every 30 seconds. After creating or revoking a key, allow up to 30 seconds for non-Registry services to pick up the change.
+Other services discover key changes via the Registry's `/api/registry/api-keys/sync` endpoint, polled every 30 seconds. Where the install runs NATS, the Registry also announces every key and grant change (`wip.cache.access.changed`), and each service syncs its keys and drops its cached grants at once — a created, narrowed or revoked key takes effect everywhere within a few seconds. Without NATS, or for a service that missed the message, allow up to 30 seconds (the poll; the 30 s grant cache for a grant change). Under a Registry outage a service keeps its last copy for up to 90 seconds (three missed polls) before refusing runtime keys with 503, so a key revoked during an outage keeps working there for that long.
 
 ### 4.5 Namespace scoping and privileged groups
 
 API keys carry a `namespaces` field that scopes their access. The rule is:
 
-- **Privileged groups** — `wip-admins` and `wip-services` — are exempt from namespace scoping. A key in either group has access across all namespaces.
+- **Privileged groups** — `wip-admins` and `wip-services` — are exempt from namespace scoping. A key in either group acts for the platform rather than for one namespace, and is never scoped: it carries no `namespaces` list, not even an empty one. The two groups do not reach the same places. `wip-admins` is admin on every namespace at every door, one locked for deletion excepted. `wip-services` is unrestricted at the Registry's own entry and synonym doors, read **and** write — resolving an entry or synonym by id or key and the Registry's search, and claiming or retiring a synonym (`POST /synonyms/add`, `/synonyms/remove`, `/synonyms/merge`, which ask write through the same flag) — on every namespace except one locked for deletion, which is closed to them as to everyone. The entry allocation and mutation routes (`/entries/register`, `/provision`, `/reserve`, `/activate`, `PUT` and `DELETE /entries`) are gated by "holds a privileged key" alone and ask no namespace permission; within that gate they split on the namespace's own status. Register, provision and reserve read that status and run only where the namespace is `active`, so an archived or locked one, or one that does not exist, is refused. Activate, `PUT /entries` and `DELETE /entries` read no status, so they reach the entries of a namespace locked for deletion as well — a hard delete asks that namespace only for its `deletion_mode`. These are the doors a service needs to resolve and maintain records belonging to other namespaces while it forwards no user identity of its own. Grants decide the per-namespace permission: the check each store asks the Registry, and the Registry's own grant doors, give a `wip-services` key no further than its grant rows, which an install gives the group none of on its own. A third set of doors is gated by group at the stores and never by a grant: reporting-sync's raw SQL (`POST /query`, `POST /export/csv`) runs a privileged key on the reader pool, which reads every namespace's tables, and reporting-sync's operator routes, `GET /health/integrity` on document-store and template-store, and namespace storage-object deletion name the group precisely because a service key holds no grants to gate them with. Storage-object deletion does ask the namespace by status: bytes are removed only while the Registry holds a deletion journal for it that is still running and the namespace is locked for deletion or already gone. So a service needs a grant for another namespace's documents, terminologies and templates, while the Registry's entry and synonym traffic and the stores' raw-SQL and operator doors run on the group. The Registry refuses a `namespaces` list on either group on create and update (422), in the install's key file (the import refuses the file) and in a system restore (the key is skipped, `scoped_privileged_key`); `wip-deploy` refuses a privileged group on a spec key. A key stored with both before the rule is named in the Registry's startup log and under `scoped_privileged_keys` in its `/health`: drop the group (`PATCH groups`), or revoke it and create it again without the list. A key that needs a namespace scope has no privileged group and gets its access through grants.
 - **Every other key** must declare `namespaces` explicitly. Non-privileged keys without a namespace scope receive 403 on every request.
-- **Single-namespace keys** get a convenience: omit the `namespace` query parameter and the server derives it from the key's scope. Multi-namespace keys must always pass `namespace` explicitly.
+- **Single-namespace keys** get a convenience: omit the `namespace` query parameter and the server derives it from the key's scope. A key scoped to one namespace plus `wip` counts as single-namespace while its permission on `wip` is read (the Registry's answer, API grants included), which is what every app key the deployer derives holds; a key that may write or administer `wip` derives nothing. Multi-namespace keys must always pass `namespace` explicitly.
 
 **Giving an app another namespace on one install.** Each app runs with a key of its own, scoped to the namespaces its manifest declares (`spec.namespaces`, `spec.namespace_access`). Adding a namespace to that scope is an operator decision for one install, not a manifest edit:
 
@@ -423,7 +444,7 @@ wip-deploy app-namespace remove wip-kb kb-research
 ```
 
 - The addition is kept in the install's saved spec, so `redeploy` keeps it. Other installs and the app's manifest are untouched.
-- Nothing restarts: the app keeps its key, and its scope changes in the key file. The Registry re-imports it within about 10 seconds (about a minute on k8s, while the Secret propagates), and the other services follow within one key sync (30 seconds). The Registry reads the reservation on the next upsert.
+- Nothing restarts: the app keeps its key, and its scope changes in the key file. The Registry re-imports it within about 10 seconds (about a minute on k8s, while the Secret propagates), and the other services follow within a few seconds where the install runs NATS, otherwise within one key sync (30 seconds). The Registry reads the reservation on the next upsert.
 - An owned namespace may be created by the app's own key, with the settings given here (`--setting deletion_mode=full`, `--setting isolation_mode=strict`, `--setting allowed_external_refs=a,b`, `--setting id_config=<json>`). The app may send its own description; any other setting must match. Or create it yourself with the master key and let the app use it.
 - `remove` takes the namespace away from the app at once, even while it holds the app's data. The namespace and its data stay; deleting them is a separate admin action.
 - An app holding the master key (`privileged_key`) takes no additions, and a namespace its manifest already declares cannot be added again.
@@ -584,42 +605,80 @@ Playwright) a browser login. The suite's logins stay separate from real
 users', the user can be removed without touching anyone else, and the suite
 reads its password from the secret file. A write made with the user's own
 OIDC token records its email as `created_by`. A write an app proxies with
-its own API key records `apikey:<key-name>` instead, unless the proxy
-forwards the user's identity and the receiving service trusts proxy headers.
+its own API key records `apikey:<key-name>` instead: `@wip/proxy` sends the
+app's key and nothing that names a person, and its `forwardIdentity` option — which used
+to copy client-sent identity headers — was removed in 0.9.0.
 
 ---
 
 ## 5. Storage and Backup
 
-### 5.1 Default layout
+### 5.1 What the data sits in: named volumes
 
-WIP creates a per-service tree under the data directory:
+Every service's data lives in a **named container volume**. The deployer does not
+create a host directory tree for it, and `~/.wip-deploy/<install>/` holds only
+rendered config (`docker-compose.yaml`, `.env`, `config/`, `secrets/`) — not data.
+An install named `wip` gets these volumes:
 
 ```
-<WIP_DATA_DIR>/
-├── mongodb/    # MongoDB data files
-├── postgres/   # PostgreSQL data files
-├── nats/       # NATS JetStream persistence
-├── garage/     # Garage object storage
-├── dex/        # Dex SQLite + state
-└── caddy/      # TLS certificates + runtime config
+wip_wip-mongodb-data      MongoDB data files
+wip_wip-postgres-data     PostgreSQL data files
+wip_wip-nats-jetstream    NATS JetStream persistence
+wip_wip-garage-meta       Garage metadata            (with garage enabled)
+wip_wip-garage-data       Garage objects             (with garage enabled)
+wip_wip-dex-db            Dex SQLite + state
+wip_wip-caddy-data        TLS certificates + runtime config
+wip_wip-caddy-config      Caddy config
 ```
 
-### 5.2 Choosing where data lives
-
-By default the data directory is `<repo-root>/data/`. Override with:
+The name is `<install>_` — the compose project, pinned to the install name by the
+rendered file's top-level `name:` — followed by the volume the component declares.
+Where that lives is the engine's business; ask it:
 
 ```bash
-# Pass to the deployer at install time
-wip-deploy install --preset standard --target compose --hostname wip-pi.local \
-  --data-dir /mnt/wip-data
+podman volume inspect wip_wip-mongodb-data --format '{{.Name}}  {{.Mountpoint}}'
 ```
 
-`WIP_DATA_DIR` is the underlying env var the deployer writes into `.env`. If you want to relocate after the install, stop services, move the tree, update `.env`, and recreate.
+A mountpoint looks like
+`<engine storage path>/volumes/wip_wip-mongodb-data/_data` — under the home of the
+user (or VM) that runs podman. Resolve it with the command above rather than
+assuming a path when you back it up or move it.
+
+### 5.2 Putting storage on another filesystem
+
+There is no data-directory option: `wip-deploy` refuses `--data-dir`, because no
+target renders it. Relocation happens one level down, at the engine — create the
+volume yourself as a bind mount of your fast disk, and the render reuses the
+volume that already exists (it declares each one with no options of its own):
+
+```bash
+sudo mkdir -p /mnt/wip-data/mongodb
+sudo chown "$USER:$USER" /mnt/wip-data/mongodb
+podman volume create --opt type=none --opt o=bind \
+  --opt device=/mnt/wip-data/mongodb  wip_wip-mongodb-data
+
+wip-deploy install --name wip ...      # otherwise the same command as before
+```
+
+Two properties to plan around:
+
+- **Create the volumes before the first apply that uses them.** The deployer
+  never moves data: a service started against a fresh volume simply sees none.
+  To move an existing install's data, stop the stack, copy the old mountpoint
+  onto the new device, create the volume, then apply.
+- **A volume you created survives `compose down -v`.** That removes the volumes
+  compose itself created, not ones it only reused (verified on podman-compose
+  1.6.0) — one more reason to keep database storage on volumes you own.
+
+The bind target's ownership has to suit the service's user inside the container —
+see §5.4.
 
 ### 5.3 Network storage (NFS / GlusterFS / Ceph)
 
-Mount the remote share at `/mnt/wip-data` (or wherever) and use `--data-dir` exactly as above. NFS works well for backup hosts and shared storage. GlusterFS and Ceph are options if you want HA across nodes; they're more involved than this guide covers — your `fstab` for NFS:
+Mount the remote share wherever you like and point the bind-mounted volumes at it,
+as in §5.2 — there is no `--data-dir` to hand it to. NFS works well for backup
+hosts and shared storage. GlusterFS and Ceph are options if you want HA across
+nodes; they're more involved than this guide covers — your `fstab` for NFS:
 
 ```
 nas.local:/exports/wip-data  /mnt/wip-data  nfs  defaults,_netdev  0  0
@@ -627,53 +686,72 @@ nas.local:/exports/wip-data  /mnt/wip-data  nfs  defaults,_netdev  0  0
 
 ### 5.4 Container user mapping (Dex)
 
-Dex runs as UID 1001 inside the container. With rootless podman, the host UID is mapped through the user namespace; the deployer handles this on a fresh install. If you set up storage manually and Dex won't start ("unable to open database file"), set ownership explicitly:
+Dex runs as UID 1001 inside the container. With rootless podman, the host UID is mapped through the user namespace; the deployer handles this on a fresh install, where Dex's state sits in the volume podman created for it. If you created that volume yourself (§5.2) and Dex won't start ("unable to open database file"), set ownership on the volume's mountpoint explicitly:
 
 ```bash
-podman unshare chown 1001:1001 <WIP_DATA_DIR>/dex
-podman restart wip-dex
+podman unshare chown 1001:1001 \
+  "$(podman volume inspect <install>_wip-dex-db --format '{{.Mountpoint}}')"
+podman restart <install>_wip-dex
 ```
+
+Containers carry the install name — `<install>_wip-<component>`, so `qwen_wip-dex`
+on an install named `qwen`. There is no `default_wip-dex` unless the install is
+called `default`.
 
 Do **not** use `chmod 777` to "fix" permission errors on auth data.
 
 ### 5.5 Backup
 
-The recommended quick backup is a stop-and-tar:
+For anything you intend to restore, prefer the **logical** per-namespace archive
+(§5.6): portable across instances and versions, and it needs no host access.
+What follows is the physical route — a whole-host snapshot that comes back on the
+same engine and the same platform version.
+
+Data lives in volumes (§5.1), so a physical backup exports volumes; podman
+handles the user-namespace mapping that a plain `tar` of the mountpoint would not:
 
 ```bash
 podman stop -a
-tar czf wip-backup-"$(date +%Y%m%d)".tar.gz -C "$WIP_DATA_DIR" .
-wip-deploy install --preset <your-preset> --target compose --hostname <your-host>   # restart
+podman volume ls --format '{{.Name}}' | grep "^<install>_wip-"
+podman volume export <install>_wip-mongodb-data -o mongodb.tar
+podman volume export <install>_wip-postgres-data -o postgres.tar
+# … each volume the install owns; `podman volume import VOLUME file.tar` restores
+podman-compose -f ~/.wip-deploy/<install>/docker-compose.yaml up -d
 ```
 
-Hot backups for the heavyweights:
+Hot backups for the two databases, without stopping the stack:
 
 ```bash
-# MongoDB
-podman exec wip-mongodb mongodump --out /data/db/backup
-cp -r "$WIP_DATA_DIR/mongodb/backup" "./mongodb-backup-$(date +%Y%m%d)"
+# MongoDB writes its dump inside its own data volume, so bring it out with
+# `podman cp` — there is no host directory it appeared in.
+podman exec <install>_wip-mongodb mongodump --out /data/db/backup
+podman cp "<install>_wip-mongodb:/data/db/backup" "./mongodb-backup-$(date +%Y%m%d)"
 
 # PostgreSQL
-podman exec wip-postgres pg_dump -U wip wip_reporting \
+podman exec <install>_wip-postgres pg_dump -U wip wip_reporting \
   > "wip-reporting-$(date +%Y%m%d).sql"
 ```
 
-For offsite storage, encrypt the backup:
+For offsite storage, encrypt before the archive leaves the host (§7.1):
 
 ```bash
-tar czf - "$WIP_DATA_DIR" \
+podman volume export <install>_wip-mongodb-data \
   | gpg --symmetric --cipher-algo AES256 \
   > "wip-backup-$(date +%Y%m%d).tar.gz.gpg"
 ```
 
 ### 5.6 Logical export/import — the wip-toolkit CLI
 
-The tar backups above are physical (whole data directory, same platform
+The exports above are physical (whole volumes, same engine and same platform
 version back). For **logical, per-namespace** data management — portable
 archives, namespace cloning, scripted/headless workflows — use the
 `wip-toolkit` CLI. It is a separate surface from the React Console's
 backup/restore (which uses document-store's engine); the CLI is for
-headless, scripted, and composable use.
+headless, scripted, and composable use. Document-store's backup carries
+every entity in every status except the inactive template versions nothing
+in the archive needs. A version a document is pinned to, or that a carried
+template extends or pins as a nested template, is always kept, and a template whose versions are all
+inactive keeps its highest. `include_inactive_templates` keeps every version.
 
 ```bash
 # Export one namespace to a portable ZIP archive (v3 format;
@@ -749,7 +827,8 @@ in §5.5.
   - grants and reservations are deleted;
   - attachments are deactivated, never deleted.
 
-  It is stack-wide, since every system backup is. It never removes:
+  A whole-stack archive's mirror is stack-wide; a scoped archive's (`--namespace`
+  backups) removes only within its scope. It never removes:
   - records the install's files manage, or grants to a key whose grants the
     key file declares;
   - the bootstrap grants;
@@ -774,8 +853,10 @@ in §5.5.
   reservations of those namespaces, the keys whose namespaces all lie in them,
   and the named attachments, and the file declares that scope. Attachments
   have no namespace, so name the ones to carry. A key in a stack-wide group
-  (`wip-admins`, `wip-services`) reaches every namespace, so it is never in a
-  scope, whatever its namespace list. The backup lists the keys the
+  (`wip-admins`, `wip-services`) is never in a scope, whatever its namespace
+  list: the group is platform standing, not a namespace grant, so a scoped
+  backup must not carry such a key and a scoped mirror must not remove one.
+  The backup lists the keys the
   scope touches but cannot carry (a namespace outside it, none, or a
   stack-wide group); the file
   still carries their grants inside the scope, and the restore warns about
@@ -795,6 +876,12 @@ in §5.5.
 - **Restored records are unmanaged** (`origin: restored`). Where the install's
   own key file or reservations file declares the same key, grant or prefix,
   the Registry's import takes it over on its next pass (§4.3).
+- **An install's reservation of a name with no namespace travels with no
+  namespace id**, because it holds none here (see "The restored namespace's
+  id" below). A restore skips such a record (`managed_on_source`): this
+  install's deployer reserves its own names. The prefix is still named in the
+  file, so a mirror keeps a reservation of that name here rather than
+  releasing it.
 - **The install's files win.** A restore never replaces a record wip-deploy
   manages on this instance, a grant to a key whose grants the key file
   declares, or a key named like a loaded config key, even with `--overwrite`.
@@ -804,13 +891,18 @@ in §5.5.
   default, `wip_auth_salt`. It is fixed for the stack's life. The file
   carries it:
   - onto a stack with the same salt, the restore proceeds as usual;
-  - onto a **fresh** stack, one holding no keys of its own (only keys its key
-    file manages), the restore adopts the file's salt and re-hashes the managed
-    keys. Services verify under it from their next key sync, within 30 s,
-    with no restart. This is the disaster-recovery path: a stack rebuilt from
-    nothing takes the old stack's keys back;
+  - onto a **fresh** stack: no keys of its own (only keys its key file
+    manages) and, when it holds managed keys, an install key file its last
+    Registry pass imported, so each managed key has a plaintext to re-hash
+    from. The restore adopts the
+    file's salt and re-hashes the managed keys. Services verify under it
+    from their next key sync, within 30 s, with no restart. This is the
+    disaster-recovery path: a stack rebuilt from nothing takes the old
+    stack's keys back;
   - onto a stack with keys of its own, it is refused (409), because adopting
-    the salt would invalidate them.
+    the salt would invalidate them. So is a stack holding only managed keys
+    whose key file was not imported (refused, failed, missing, or no path
+    configured): no managed key has a plaintext to re-hash from.
 
   The salt is not secret from whoever holds the file. Its value is that
   stacks do not share one constant. `WIP_AUTH_API_KEY_HASH_SALT` now only
@@ -835,13 +927,18 @@ in §5.5.
 - **Either order.** Every namespace has a `namespace_id`, its identity apart
   from its name, and the archive records the one each grant is for. A grant
   whose namespace is here (a namespace, active or archived, or a reservation,
-  holding that id) is written as it was. Any other grant is written
-  **orphaned**, with the id: on a name nobody holds here, and on a name held
-  here by *another* namespace (a namespace or reservation of the same name
-  with another id, such as another owner's reservation). An orphan counts as
-  no grant until it is activated, and the report lists it. (A key whose own
-  `namespaces` list names the prefix still reads it, as any such key does
-  without a grant.) A grant the archive holds orphaned never replaces one
+  holding that id) is written as it was. Any other grant **with an id** is
+  written **orphaned**, with the id: on a name nobody holds here, and on a name
+  held here by *another* namespace (a namespace or reservation of the same name
+  with another id, such as another owner's reservation). A grant archived
+  with **no** id was given while no namespace held its name on the source (a
+  key-file grant, or a key created listing a namespace not yet created): it
+  is written effective, as it was, for the namespace that takes the name
+  later, and skipped (`unrelated_namespace_here`) where a namespace of the
+  name is here already. An orphan counts as
+  no grant until it is activated, and the report lists it. A key's own
+  `namespaces` list does not stand in for it: the list is the key's scope
+  and gives no access by itself. A grant the archive holds orphaned never replaces one
   that is effective here. An orphan is activated when a namespace **with its
   id** is created, by whoever creates it, which the ID-preserving namespace
   restore does; or when a namespace admin activates it (`POST
@@ -853,19 +950,29 @@ in §5.5.
   restored in either order, and re-running the system restore is safe. A
   disaster recovery done with a *fresh* restore (new ids, a copy) leaves the
   grants orphaned: activate them on the copy if they should apply there.
+- **Version 1 archives are refused.** Backups write `version: 2`: every
+  read a key has is a grant in the archive. A `version: 1` archive is refused
+  (422). A Registry from before version 2 refuses a version 2 archive.
 - **Archives without namespace ids are refused**, system and namespace
-  archives alike. To bring one forward, restore it on a WIP from before
+  archives alike. A namespace archive whose manifest records no namespace
+  config at all (the namespace had no Registry record when it was backed up)
+  is the exception: nothing in it names a namespace, so it is restored under
+  the id and settings this install gives the namespace, with a job warning. To bring one forward, restore it on a WIP from before
   namespace ids, start this version (its startup gives every namespace and
   reservation an id, and deletes orphaned grants it cannot match), and back
   up again.
 - **A namespace restore creates namespaces as the requester.** A platform
   admin's namespace restore applies the archive's namespace settings. Anyone
   else's never changes a namespace's settings: an existing namespace keeps
-  its own, and a missing one is created with the requester's own key, as
-  reserved (so a reservation's holder gets the reservation's settings, and
-  anyone else is refused). Each archive setting not applied is a warning on
-  the job. Creating a namespace this way needs an API key; a login can
-  restore only into a namespace that exists. One consequence for disaster
+  its own, and a missing one is created with the requester's own
+  credential, as reserved (so a reservation's holder gets the reservation's
+  settings, and anyone else is refused). Each archive setting not applied is
+  a warning on the job. Every namespace create or configure goes out with
+  the requester's credential, never document-store's key: an API key, or an
+  OIDC login's bearer token, which the Registry validates itself. A login
+  forwarded by a gateway has no credential of its own to pass on, so it can
+  restore only into an existing namespace, and not as a platform admin
+  (whose restore always configures the namespace). One consequence for disaster
   recovery: a reservation holder's restore of a missing namespace gets the
   reservation's `id_config`, not the archive's, so a prefixed id scheme is
   not carried over and new ids are minted the reservation's way from then
@@ -874,8 +981,14 @@ in §5.5.
 - **The restored namespace's id.** A platform admin's ID-preserving restore
   re-creates the namespace under its archived `namespace_id`, unless a
   namespace on this install already holds that id (restoring beside the
-  original makes a copy, with a new id; the job warns). Onto a name reserved
-  here for another id it is refused (409): release the reservation first. A
+  original makes a copy, with a new id; the job warns). Onto a name a runtime
+  key reserved here for another id it is refused (409), so restore a
+  namespace's data before creating the keys that reserve its name; to restore
+  now, a platform admin releases that reservation
+  (`DELETE /api/registry/reservations/{prefix}`) and the key reserves the name
+  again afterwards. A name this install reserves for one of its apps holds no
+  id while no namespace of it exists, so the app can stay installed: delete
+  the namespace, then restore it, before the app's bootstrap re-creates it. A
   reservation holder's restore creates the namespace under the reservation's
   id, and a fresh restore under a new one; the job warns when the namespace
   is not the archived one, since the archive's orphaned grants then stay
@@ -951,8 +1064,8 @@ The auth-gateway terminates OIDC, validates the JWT, and forwards the request to
 - **Manifest:** `routes[].auth_required: true` on every protected route.
 - **App env:** `WIP_API_KEY` (or `WIP_API_KEY_FILE`) for outbound API calls. No OIDC client config, no session secret, no cookie config.
 - **In WIP today:** react-console.
-- **When to pick:** you need per-user authorization but don't need to customize claims handling, session lifetime, profile pages, or the OIDC flow itself.
-- **What you give up:** no control over the auth flow. The gateway's verification logic is what it is.
+- **When to pick:** you want the platform to decide who may open the app, and to be handed the verified user and their groups, without customizing claims handling, session lifetime, profile pages, or the OIDC flow itself. Note what the shape does **not** buy you: the gateway gates the door, it does not authorize the user inside it. Your app calls WIP with its own key, which is `admin` on your namespaces (or, for an app declaring `privileged_key: true`, the install's master key, which is unrestricted), so any user you admit can do whatever that key may do until your own code says otherwise — decide your viewer/editor split in your route handlers, on `X-WIP-Groups`. See `wip-deployable-app-contract.md`, "You are the authorization layer for your own users".
+- **What you give up:** no control over the auth flow. The gateway's verification logic is what it is, and the groups it hands you are the ones the user had when they logged in (up to `SESSION_MAX_AGE`, 24 h by default), not a live read from Dex.
 
 #### Shape B — App-side OIDC (sharing Dex as IdP)
 
@@ -972,7 +1085,7 @@ The app authenticates as a service, not a user. Requests carry `X-API-Key` (or u
 - **App env:** `WIP_API_KEY` or `WIP_API_KEY_FILE`. Nothing else auth-related.
 - **In WIP today:** WIP-KB's askBar NL-query endpoint (talks to the platform via a privileged API key, independent of the session-based user auth on its UI routes); admin scripts; batch importers.
 - **When to pick:** your app doesn't have a per-user model. Admin tools, batch processors, system services.
-- **What you give up:** audit trail attribution to a user. Every action looks like the service did it. If "who initiated this" matters later, you'll regret it.
+- **What you give up:** a user in the record. Every action looks like the service did it. Shape A does not change this: a request through an app reaches WIP under the app's key either way, so `created_by` reads `apikey:app-<name>` (`apikey:legacy` for an app on the install's privileged key); if "who initiated this" matters, store the user in a field of your own template.
 
 #### Decision matrix
 
@@ -981,8 +1094,15 @@ The app authenticates as a service, not a user. Requests carry `X-API-Key` (or u
 | Does your app need user identity? | yes | yes | no |
 | Custom claims / session lifetime / login UX? | no | yes | n/a |
 | Integration with non-WIP IdPs (Google, Okta, etc.)? | no | yes | n/a |
-| Per-user authorization on routes? | yes | yes | no |
-| Will every request look like "the service did it"? | no | no | yes |
+| Can your own route handlers gate on the user's groups? | yes | yes | no |
+| Will every request look like "the service did it"? | yes | yes | yes |
+
+The last row is the same in every column, and that is the point: a request reaches WIP under your
+app's key whatever the shape, so `created_by` reads `apikey:app-<name>` — the master key's name,
+`apikey:legacy`, for an app on a privileged key — and not the person. And the groups row is a
+capability, not a permission the platform enforces — the gateway decides who may open the app, while
+what a user may do inside it is your route handlers' decision. See §6.2 Shape A, and
+`wip-deployable-app-contract.md`, "You are the authorization layer for your own users".
 
 #### Failure modes for picking wrong
 
@@ -990,7 +1110,7 @@ The app authenticates as a service, not a user. Requests carry `X-API-Key` (or u
 |---|---|---|
 | Shape B when A would have worked | You wired up sessions, cookies, OIDC client, `trust proxy`, the §6.3 gotchas — all for what `X-WIP-User` would have given you for free | Medium: rip out scaffold, switch manifest to `auth_required: true`, replace session middleware with header reads |
 | Shape A when you actually need custom claims | You hit a wall when needing to extend the gateway's verification, or wanting non-standard session lifetimes | High: switch to B mid-life; everything Shape A skipped you now have to implement |
-| Shape C when you need user identity | Audit logs say "service did it"; can't attribute actions; security review later asks "who" and you can't answer | High: add a session/identity layer onto an app that wasn't designed for one |
+| Shape C when you need user identity | Your server never learns who is asking: no `X-WIP-User` to gate on, to store, or to answer with later. (The audit record naming "the service" is not this gap — it reads `apikey:app-<name>` under every shape; Shape C's gap is that your own code cannot tell either.) Security review asks "who" and you can't answer | High: add a session/identity layer onto an app that wasn't designed for one |
 
 #### Combining shapes for different endpoints
 
@@ -1069,10 +1189,14 @@ they run. Without the edge:
 - records already active stay active but are not served, so their apps go
   offline until the edge is back. Reads say so: every attachment in a list or
   get carries `served` (true when it is active and an edge runs) and, when
-  false, `not_served_reason`: `inactive`, `upstream_invalid` (a record
-  stored before the host rule below: the edge refuses its host),
-  `no_app_edge`, or `policy_unavailable` (the attach policy file cannot be
-  used, so the edge serves nothing). `served` is not a reachability check: the Registry never
+  false, `not_served_reason`: `inactive`, `name_invalid` (a record stored
+  while a name could end with a hyphen: no origin can carry it and the edge
+  refuses it; deactivate it and attach the app again under a valid name),
+  `upstream_invalid` (a record stored before the host rule below: the edge
+  refuses its host),
+  `no_app_edge`, or `policy_unavailable` (the Registry cannot use the attach
+  policy file; the app edge reads the file on its own, so what it serves may
+  differ). `served` is not a reachability check: the Registry never
   calls an upstream, and the edge can still refuse a record when it resolves
   it;
 - a system restore skips the archive's active attachments
@@ -1113,7 +1237,9 @@ curl -k -X POST https://<host>/api/registry/attachments/deactivate \
 ```
 
 - **One record per app**, keyed by `name`, owning the origin
-  `<name>.<hostname>`. The route fields match a manifest's route:
+  `<name>.<hostname>`. The name is that origin's first DNS label: lowercase
+  letters, digits and inner hyphens, 2 to 41 characters, starting with a
+  letter and ending with a letter or digit. The route fields match a manifest's route:
   `auth_required`, `allowed_groups`, `upstream_host_header`, `streaming`.
   An attachment is served at its origin's root, so there is no prefix
   setting; a record stored with `strip_prefix`,
@@ -1121,15 +1247,17 @@ curl -k -X POST https://<host>/api/registry/attachments/deactivate \
   the Registry's startup, and a system archive carrying them is refused
   (restore it on an install from before, and back that install up again). Then `upstream_tls` (`verify`, and
   an optional `ca_pem` holding the CA certificate itself), `display_name`,
-  `ui_only` and `health`. Writes are bulk upserts and always answer 200
-  with per-item results. **Never deleted:** deactivate it, and write it
+  `ui_only` and `health`. Writes are bulk upserts: a request whose body
+  validates answers 200 with per-item results; an item the request schema
+  refuses rejects the whole request with 422, and nothing is written. **Never deleted:** deactivate it, and write it
   again to revive it.
 - **A write replaces the whole record.** `auth_required` and
   `allowed_groups` are required on every write (`[]` means any logged-in
   user). A client that sends only some fields fails with 422 rather than
   silently opening the app to more users. Send the full record you read.
 - **The upstream is scheme, host and optional port only:** no path,
-  credentials, query or fragment. The router proxies every path of the
+  credentials, query or fragment, and no port 0 (omit the port for the
+  scheme's default). The router proxies every path of the
   app's origin to the same path on the upstream.
 - **The host is an IP literal or a DNS name of RFC 1123 labels:** letters,
   digits and inner hyphens, 1 to 63 characters each. An underscore (common
@@ -1152,7 +1280,9 @@ curl -k -X POST https://<host>/api/registry/attachments/deactivate \
 - **Refused upstreams** (`forbidden`, `details.rule: upstream_blocked`):
   anything resolving to one of the install's own hosts (the deployer
   renders them into `WIP_ATTACH_POLICY_FILE`: its containers and services,
-  its public hostname, and on k8s the API server's names), or to a
+  its public hostname, on k8s the API server's names, and on compose and
+  dev the host's container aliases `host.containers.internal` and
+  `host.docker.internal`), or to a
   loopback, link-local (cloud metadata), unspecified or multicast address,
   or to the cloud metadata addresses outside link-local (`fd00:ec2::254`,
   `100.100.100.200`). IPv4-mapped IPv6 addresses count as the IPv4 address
@@ -1163,6 +1293,14 @@ curl -k -X POST https://<host>/api/registry/attachments/deactivate \
   umbrella on another). The authoritative check is the router edge's, when
   it resolves the upstream. A host that doesn't resolve from the Registry
   is accepted with a warning.
+- **On compose and dev, the host is refused too.** The host publishes the
+  front door's port, so an upstream on it loops back through the front
+  door. The edge refuses the host's addresses as well as its aliases: its
+  default gateway on the install's network, read at start. An app running
+  directly on the compose host cannot be attached; run it in a container on
+  the install's network (`<install>_wip-network`) instead. An install host that stops
+  resolving for a moment (a container being recreated) keeps blocking the
+  addresses it last resolved to.
 - **On k8s,** a blocked name resolves to its Service's ClusterIP, so an
   upstream given as a WIP *pod* IP isn't caught by the name check. The
   rendered NetworkPolicy `app-edge-egress` takes the edge out of the
@@ -1225,10 +1363,10 @@ If host-level encryption isn't possible, the alternatives are weaker but availab
 - **MongoDB Community** does not support encryption at rest. Either upgrade to Enterprise or rely on host-level encryption.
 - **PostgreSQL** has no built-in at-rest encryption. `pgcrypto` does column-level encryption inside the database, with the usual key-management trade-offs.
 
-Encrypt **backups** before they leave the host:
+Encrypt **backups** before they leave the host (the volume export of §5.1):
 
 ```bash
-tar czf - "$WIP_DATA_DIR" \
+podman volume export <install>_wip-mongodb-data \
   | gpg --symmetric --cipher-algo AES256 \
   > backup.tar.gz.gpg
 ```
@@ -1251,7 +1389,7 @@ services (MongoDB, PostgreSQL, NATS, Garage, Dex) are not restarted this way.
 |---|---|---|
 | The install's **master key** (`secrets/api-key`), read by every service and app | install secret | `wip-deploy rotate-key --secret api-key --name <install>` |
 | **Declared keys** (`auth.api_keys`, e.g. agent keys) | install secret + rendered `api-keys.json` | `wip-deploy rotate-key <key-name> --name <install>` |
-| **Runtime keys** (console / `POST /api/registry/api-keys`) | Registry (MongoDB, bcrypt hash) | revoke + create a new one; other services see the change within the 30 s key sync |
+| **Runtime keys** (console / `POST /api/registry/api-keys`) | Registry (MongoDB, bcrypt hash) | revoke + create a new one; other services see the change within a few seconds (NATS), at most the 30 s key sync |
 
 `rotate-key` names the secret file that holds the new value
 (`~/.wip-deploy/<name>/secrets/<secret>`), not the value itself, so the key
@@ -1259,7 +1397,11 @@ does not land in a terminal log or an agent's transcript; `--show-key` also
 prints the plaintext once. It then names the services the apply
 restarted, and probes the install's public URL: the Registry must
 accept the new key and refuse the old one, or the command fails (`--no-check`
-skips the probe). There is no grace window — once the apply completes, the
+skips the probe). When the probe cannot ask over TLS — no trust anchor, a
+certificate that does not verify against it, or no answer from the install at
+all with the last attempt failing its TLS handshake — the check is reported as
+not run and the command exits 0:
+the rotation is done, and the keys are never sent unverified. There is no grace window — once the apply completes, the
 old value gets 401.
 
 After rotating:
@@ -1333,6 +1475,11 @@ Add `--live` to also test the running install through its public URL:
 wip-deploy verify --security --live --name <name>
 ```
 
+- The Registry must report that its last pass imported the install's key
+  file. A refused file (a key named twice) imports none of it, and a pass
+  that failed partway may have applied some; either way the previous keys
+  keep serving while the apply reports success. A Registry still starting,
+  or one whose image does not report the import, fails the check too.
 - Every protected route must refuse a request without credentials, and
   health probes must answer without one.
 - reporting-sync must run on its unprivileged PostgreSQL roles.
@@ -1352,7 +1499,7 @@ release claims.
 
 ### 7.4 Ongoing health monitoring
 
-Every WIP service exposes `/health`, `/metrics`, and `/health/integrity`, but in a non-techie deployment nobody is watching them. `wip-toolkit status` aggregates these and exits non-zero on anomalies — wire it to cron + email and the install will tell you when something is wrong:
+Every WIP service exposes `/health` (and document-store, template-store and reporting-sync a `/health/integrity` check), but in a non-techie deployment nobody is watching them. `wip-toolkit status` aggregates these and exits non-zero on anomalies — wire it to cron + email and the install will tell you when something is wrong:
 
 ```cron
 */5 * * * *  /usr/local/bin/wip-toolkit --proxy --host wip.local status --quiet --json | mail -E -s "WIP status alert" you@example.com
@@ -1451,10 +1598,10 @@ If using SSH stdio and the connection drops:
 | 404 on `/api/<svc>/...` calls | §3.2 Caddy `handle` vs `handle_path` | Use `handle`, not `handle_path` |
 | Health probe says "200" but the service isn't really up | §3.3 Caddy 200-on-unmatched | Validate by content, not just status code |
 | Env change didn't take effect | §7.2 Key rotation | `wip-deploy redeploy --name <install>` (or `podman-compose down && podman-compose up -d`) — a `restart` keeps the old env |
-| "unable to open database file" on Dex | §5.4 Container user mapping | `podman unshare chown 1001:1001 <data-dir>/dex` |
+| "unable to open database file" on Dex | §5.4 Container user mapping | `podman unshare chown 1001:1001 "$(podman volume inspect <install>_wip-dex-db --format '{{.Mountpoint}}')"` |
 | App returns 502 calling WIP from inside its container | §6.3 gotcha 2 | Use `http://wip-caddy:8080`, not `https://wip-caddy:8443` |
 | App's static assets return 404 with MIME-type errors | §6.3 gotcha 1 | Rebuild the image with Vite's default base `/` |
-| Non-privileged API key gets 403 on every call | §4.5 Namespace scoping | Add a `namespaces` field; or put the key in `wip-admins` / `wip-services` |
+| Non-privileged API key gets 403 on every call | §4.5 Namespace scoping | Add a `namespaces` field naming what the app needs — key creation writes a grant on each listed namespace, `read` unless the call grants more. `wip-admins` clears this by being admin everywhere; `wip-services` does not: at a store's per-namespace check such a key gets no further than its grant rows, and with none it still sees no namespace |
 | MongoDB won't start on a network filesystem | §5.3 Network storage | WiredTiger doesn't like some NFS configurations; prefer local storage for MongoDB |
 
 ---

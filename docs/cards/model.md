@@ -1,10 +1,30 @@
 <!-- card-sources: what this card condenses; checked by components/mcp-server/tests/test_card_drift.py
-wip://data-model sha256:fe9df0a23aa33572 reviewed:85d8b349
-wip://conventions sha256:abd3719f9b6eaae4 reviewed:63b3c0e9
-docs/WIP_PoNIFs.md sha256:3d8ca0d430f1d065 reviewed:e752beeb
-docs/design/ontology-support.md sha256:06666e3c8f3a3cc1 reviewed:ea985986
-docs/slash-commands/app-builder/wip-implement.md sha256:1afef1d1999621a1 reviewed:809f9059
-docs/slash-commands/app-builder/wip-design-model.md sha256:88c3300b894dc3ca reviewed:809f9059
+wip://data-model sha256:004a36c31d4d1177 reviewed:ad15744b
+wip://conventions § Bulk-First: 200 OK Always sha256:b4ebae4a0b03c35b reviewed:ad15744b
+wip://conventions § Timeouts: a Timed-Out Write May Still Land sha256:38a8fce824029f07 reviewed:ad15744b
+wip://conventions § Partial Updates: update_document (PATCH) sha256:7eca0220b79bc99d reviewed:ad15744b
+wip://conventions § Idempotent Bootstrap (apps installing themselves) sha256:fbbc08c98a19c090 reviewed:ad15744b
+wip://conventions § Soft Delete — Inactive Means Retired, Not Deleted sha256:be0be993b30c4ac4 reviewed:ad15744b
+wip://conventions § Identity & Versioning sha256:fd5c96e342cd8e33 reviewed:ad15744b
+wip://conventions § Namespaces & Authorization sha256:64f82a04606234e7 reviewed:846c745e
+wip://conventions § Ontology Relations sha256:e0895717e79cd785 reviewed:ad15744b
+wip://conventions § Template Cache sha256:f436476d4a4669f7 reviewed:ad15744b
+wip://conventions § Deleting, Re-creating and Merging sha256:db228566fe9977b3 reviewed:ad15744b
+docs/WIP_PoNIFs.md sha256:ceab9dd9f4cc6501 reviewed:846c745e
+docs/design/ontology-support.md § What WIP Covers sha256:162d9dd66ec23c2d reviewed:ad15744b
+docs/design/ontology-support.md § Model: TermRelation sha256:7bfb2187525e5f5a reviewed:ad15744b
+docs/design/ontology-support.md § Relation Types sha256:bb495dedf5c7a143 reviewed:ad15744b
+docs/design/ontology-support.md § Registry Synonyms for Identity Mapping sha256:3be476d75a963ddb reviewed:ad15744b
+docs/design/ontology-support.md § Interaction with parent_term_id sha256:098d2ac7013dac3c reviewed:ad15744b
+docs/design/ontology-support.md § Relation CRUD sha256:64f7f4d55afb7d9f reviewed:ad15744b
+docs/design/ontology-support.md § Traversal Queries sha256:4f10faee9601502d reviewed:ad15744b
+docs/design/ontology-support.md § Ontology Import sha256:fc9f8c9173c20f37 reviewed:ad15744b
+docs/slash-commands/app-builder/wip-implement.md § Before Any MCP Calls sha256:5ce7611855169a2e reviewed:ad15744b
+docs/slash-commands/app-builder/wip-implement.md § Steps — Strict Order, Using MCP Tools sha256:645952308210f554 reviewed:ad15744b
+docs/slash-commands/app-builder/wip-implement.md § Error Handling sha256:105fdb4e38acc215 reviewed:ad15744b
+docs/slash-commands/app-builder/wip-design-model.md § Steps sha256:0fcf6e4cf3aea868 reviewed:ad15744b
+docs/slash-commands/app-builder/wip-design-model.md § Field Naming — Use WIP's Names sha256:6092590ffdb9293a reviewed:ad15744b
+docs/slash-commands/app-builder/wip-design-model.md § Gate sha256:a47f066953868782 reviewed:ad15744b
 -->
 # WIP model card — Phase 2–3: designing and implementing the data model
 
@@ -21,9 +41,10 @@ docs/slash-commands/app-builder/wip-design-model.md sha256:88c3300b894dc3ca revi
 - `type: term` → `terminology_ref` (NOT `terminology_id`).
 - `type: reference` → `reference_type` (document | term | terminology | template) plus `target_templates` (document refs) or `target_terminologies` (term refs).
 - `type: object` → `template_ref` (NOT `template_id`) plus `template_ref_version` (mandatory with `template_ref`).
-- `type: array` → `array_item_type`; `array_terminology_ref` / `array_template_ref` / `array_file_config` for term / object / file items; an array of references must set `reference_type`.
+- `type: array` → `array_item_type` (unset: items unchecked); `array_terminology_ref` / `array_template_ref` / `array_file_config` for term / object / file items; an array of references must set `reference_type`.
 - Terms: `value` (unique within terminology), `label`, optional `description`, `names` or `aliases`.
 - `full_text_indexed: true` only on string fields with reporting sync enabled.
+- Field names: no `.`, `"` or NUL.
 
 ## Identity fields — the hash decides create vs update
 - `create_document` is an upsert: same identity hash → new version of the same document; different hash → new document.
@@ -34,7 +55,7 @@ docs/slash-commands/app-builder/wip-design-model.md sha256:88c3300b894dc3ca revi
 - Empty `identity_fields` = append-only: every create makes a new document, and `update_document` (PATCH) is rejected with `append_only`. Use it only for event logs and similar.
 - Do not add a synthetic identity field to a template that should be append-only.
 - A term- or reference-typed identity field hashes the resolved referent's canonical ID, not the spelling: aliases of one term are one identity. If it cannot be resolved the write is rejected (fail-closed); an ambiguous name on an identity field is rejected too.
-- `identity_fields` cannot change across template versions (`identity_fields_immutable`). Changing identity is a fork: declare a new template value. Get it right in Phase 2.
+- `identity_fields` and their types are fixed (`identity_fields_immutable`); new identity = new template value. Get it right in Phase 2.
 - PATCH cannot change identity fields (`identity_field_change`) — create a new document instead.
 
 ## `metadata.*` is never identity or structure
@@ -52,8 +73,8 @@ docs/slash-commands/app-builder/wip-design-model.md sha256:88c3300b894dc3ca revi
 - `activate_template` validates and activates, cascading to referenced drafts. All-or-nothing: if any template in the chain fails, none activate. `dry_run=true` validates only.
 
 ## Template versions
-- `create_template` is an upsert on (namespace, value): identical → `unchanged`; any difference → `updated`, new version N+1 with a diff in `details`. It never errors on a same-name create — read the status.
-- `usage`, `versioned` and edge endpoint lists cannot change on a re-post (`immutable_property`).
+- `create_template` upserts on (namespace, value): identical → `unchanged`; any difference → `updated`, version N+1, diff in `details`. Read the status; only a draft onto an existing value errors.
+- `usage`, `versioned`, `reporting.table_name` and edge endpoint lists never change (`immutable_property`).
 - The old version STAYS ACTIVE. Retire it with `deactivate_template(template_id, version=N)` — `version` is required.
 - Always pass `template_version` in `create_document`; without it WIP picks "latest active", which may be the wrong one.
 - "Latest" resolution is cached for 5 s — after a template change, wait or pin the version.
@@ -65,9 +86,9 @@ docs/slash-commands/app-builder/wip-design-model.md sha256:88c3300b894dc3ca revi
 - It needs two `reference_type: document` fields named exactly `source_ref` and `target_ref`, plus non-empty template-level `source_templates` and `target_templates`.
 - Do not set `target_templates` on `source_ref`/`target_ref` — it is derived from the template-level lists and discarded.
 - Properties of the interaction itself (role, quantity) are further fields.
-- An edge lives in its source's namespace (`cross_namespace_relationship` otherwise); its target may be in another namespace the reference gates allow. Archived endpoints are rejected.
-- `versioned: false` (any template with identity fields; edges are the typical use) = updates overwrite in place, documents stay at version 1, no history. It requires non-empty `identity_fields`; declare them explicitly, e.g. `[source_ref, target_ref]` (`create_edge_type` fills that in when omitted; `create_template` does not). Add a third field (e.g. `role`) to allow several edges between one pair.
-- `usage` and `versioned` are immutable after creation — choose deliberately.
+- An edge lives in its source's namespace (`cross_namespace_relationship` otherwise); its target may be in another namespace the reference gates allow. A soft-deleted endpoint only warns.
+- `versioned: false` (any template with identity fields; typically edges) = updates overwrite in place, documents stay at version 1, no history. It requires non-empty `identity_fields`; declare them explicitly, e.g. `[source_ref, target_ref]` (`create_edge_type` fills it in; `create_template` does not). A third field (e.g. `role`) allows several edges per pair. PATCH: `if_match` = `revision`, not `version`.
+- Choose `usage` and `versioned` deliberately.
 - To let new templates take part, widen with `add_edge_type_endpoints` — never delete and recreate (strands existing edges). Endpoints cannot be removed.
 - Query with `get_document_relationships` and `traverse_documents`; these work only on `usage: "relationship"` templates.
 

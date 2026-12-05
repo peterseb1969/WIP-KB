@@ -69,7 +69,9 @@ All delete operations default to setting `status: "inactive"` — records remain
 
 ### Retry Behavior
 
-GET requests retry automatically on 502/503/504 with exponential backoff (default: 2 retries). **POST/PUT/DELETE never retry** — mutations fail immediately on any error. This prevents double-creates.
+GET requests retry automatically on 502/503/504, a timeout or a network error, with exponential backoff (default: 2 retries). **POST/PUT/PATCH/DELETE never retry** — mutations fail immediately on any error. This prevents double-creates.
+
+**A call the server may run long is the exception: its timeout is final.** Five methods give their request a floor (`minTimeout`) — `reporting.runQuery`, `reporting.readViewRows`, `reporting.exportTableCsv`, `reporting.exportQueryCsv`, `reporting.getIntegrityCheck` — because their route is allowed to work past the client's default: a query up to 300 s, a CSV export up to 600 s, a full integrity scan up to 1800 s, and a limited scan up to the server's per-document budget, which past 150 000 documents exceeds 1800 s. For these, an attempt that ends without an answer — a timeout, or a connection that broke mid-call — is not re-issued. The server does not stop a scan or an export because the client stopped waiting, so retrying ran the same work up to three times — three exports for one slow table, about 90 minutes and three store scans for one integrity check. A 502/503/504 means nothing ran, so it still retries — on a GET, and of the five only `exportTableCsv` and `getIntegrityCheck` are GETs; `runQuery`, `readViewRows` and `exportQueryCsv` are POSTs, which never retry. A retried attempt gets a full timer of its own. There is no per-call `retry` in `@wip/client`: `retry` is set once, on the client, and the floor holds at any `maxRetries` — a floored call takes one attempt on a timeout or a dropped connection. The client setting still governs the gateway statuses: `retry: { maxRetries: 0 }` is what stops those two GETs from re-issuing after a 502/503/504, and it does so for every GET. A timeout means the server did not answer within its own limit — shorten the work (a smaller `document_limit` or `timeout_seconds`, a narrower export) rather than asking again.
 
 ---
 
@@ -137,9 +139,12 @@ const client = createWipClient({
   timeout: 30_000,
 
   // Optional: retry config for GET requests (default: 2 retries with exponential backoff)
+  // A long reporting call (see Retry Behavior) is not re-sent after a timeout or
+  // a dropped connection.
   retry: { maxRetries: 2, baseDelayMs: 500, maxDelayMs: 5_000 },
 
-  // Optional: called on 401/403 responses (e.g., redirect to login)
+  // Optional: called on 401 — the credentials were refused (e.g., redirect to login).
+  // Not on 403: that refuses an action to a valid identity, and signing in again cannot help.
   onAuthError: () => { window.location.href = '/login' },
 })
 
@@ -157,7 +162,7 @@ client.setAuth(new OidcAuthProvider(() => oidcManager.getAccessToken()))
 
 The `OidcAuthProvider` takes a callback, not a static token. It calls your function on every request, so token refresh is handled by your OIDC library. The provider has **zero OIDC dependencies** — bring your own library (oidc-client-ts, Auth0, etc.).
 
-API key auth headers are cached internally for performance (the key is static; the cache clears on a 401/403 or `setAuth()`). OIDC headers call your `getToken` callback fresh on every request, so a token your OIDC library rotates is always current — the transport never pins a stale bearer.
+API key auth headers are cached internally for performance (the key is static; the cache clears on a 401/403 or `setAuth()`). To rotate a key on a live client, call `client.setAuth(new ApiKeyAuthProvider(newKey))`. OIDC headers call your `getToken` callback fresh on every request, so a token your OIDC library rotates is always current — the transport never pins a stale bearer.
 
 ---
 
@@ -177,7 +182,7 @@ for typing and subclassing; in normal use you reach them through the
 client properties above rather than constructing them directly. The
 sections below document each service's methods through those properties.
 
-All services route through the `baseUrl`. The Caddy reverse proxy routes `/api/def-store/*`, `/api/template-store/*`, etc. to the correct service port. The client always sends requests to `baseUrl + /api/<service>/...` — Caddy is required to route them correctly. In browser apps behind the `@wip/proxy` mount, use ``baseUrl: `${import.meta.env.BASE_URL}wip` `` — a deployed app lives under `/apps/<name>/`, so a bare `'/wip'` works only for an app served at `/`. Use `baseUrl: ''` for direct Caddy access. In Node.js scripts, use `baseUrl: 'https://your-host:8443'`.
+All services route through the `baseUrl`. The Caddy reverse proxy routes `/api/def-store/*`, `/api/template-store/*`, etc. to the correct service port. The client always sends requests to `baseUrl + /api/<service>/...` — Caddy is required to route them correctly. In browser apps behind the `@wip/proxy` mount, use ``baseUrl: `${import.meta.env.BASE_URL}wip` `` — a deployed app is served at the root of its own origin (`https://<label>.<host>/`), so with Vite's default base that is `/wip`. Use `baseUrl: ''` for direct Caddy access. In Node.js scripts, use `baseUrl: 'https://your-host:8443'`.
 
 ---
 
@@ -268,19 +273,24 @@ await client.defStore.updateTerm('COUNTRY:United States', {
 ### Validation
 
 ```typescript
-// Validate a single value against a terminology
-const result = await client.defStore.validateValue({
-  terminology_value: 'COUNTRY',
-  value: 'US',
-})
+// Validate a single value against a terminology. `terminology_id` takes any
+// identifier — canonical id, value, 'ns:VALUE' or a Registry synonym — and the
+// options namespace is where a value or synonym resolves.
+const result = await client.defStore.validateValue(
+  { terminology_id: 'COUNTRY', value: 'US' },
+  { namespace: 'wip' },
+)
 
-// Bulk validate
-const results = await client.defStore.bulkValidate({
-  items: [
-    { terminology_value: 'COUNTRY', value: 'US' },
-    { terminology_value: 'GENDER', value: 'Male' },
-  ],
-})
+// Bulk validate — one namespace for the whole request
+const results = await client.defStore.bulkValidate(
+  {
+    items: [
+      { terminology_id: 'COUNTRY', value: 'US' },
+      { terminology_id: 'GENDER', value: 'Male' },
+    ],
+  },
+  { namespace: 'wip' },
+)
 ```
 
 ### Import/Export
@@ -298,7 +308,7 @@ const imported = await client.defStore.importTerminology({
 
 // Export
 const exported = await client.defStore.exportTerminology('COUNTRY', {
-  format: 'json',              // or 'csv'
+  format: 'json',              // or 'csv', which resolves to the CSV text
   includeRelations: true,
   includeInactive: false,
   includeMetadata: true,
@@ -341,11 +351,13 @@ await client.defStore.createTermRelations([
 ], 'wip')
 
 // Traversal
+// namespace is required on all four traversal calls (the service answers 422 without it).
 const ancestors = await client.defStore.getAncestors('ALZHEIMERS_DISEASE', {
   relation_type: 'is_a',
+  namespace: 'wip',
   max_depth: 10,
 })
-const descendants = await client.defStore.getDescendants('NEUROLOGY', { max_depth: 3 })
+const descendants = await client.defStore.getDescendants('NEUROLOGY', { namespace: 'wip', max_depth: 3 })
 
 // Direct neighbors (depth 1 by definition — no max_depth).
 // relation_type defaults to is_a on the server; pass another type to
@@ -497,8 +509,10 @@ const bulk = await client.documents.createDocuments([
 // Document versions
 const versions = await client.documents.getVersions('my-document-id')
 
-// Look up by identity hash
-const byIdentity = await client.documents.getDocumentByIdentity('abc123hash')
+// Look up by identity hash. A hash is unique only within a template and
+// namespace: pass both (templateId takes a value or id), or a hash several
+// documents share answers 409 (WipConflictError) with the candidates.
+const byIdentity = await client.documents.getDocumentByIdentity('abc123hash', false, 'my-ns', 'PATIENT')
 
 // Delete (soft-delete); re-posting the document's full data brings it back
 await client.documents.deleteDocument('my-document-id', 'user@example.com')
@@ -541,7 +555,7 @@ const results = await client.documents.queryDocuments(
 )
 ```
 
-`getDocument(id, version?, namespace?)` and `getDocumentByIdentity(hash, includeInactive?, namespace?)` take the same optional trailing argument. A **single-namespace key** derives the namespace automatically, so you can omit it.
+`getDocument(id, version?, namespace?)` and `getDocumentByIdentity(hash, includeInactive?, namespace?, templateId?)` take the same optional namespace argument. A **single-namespace key** derives the namespace automatically, so you can omit it.
 
 ### Table View & CSV Export
 
@@ -588,7 +602,11 @@ if (preview.failed === 0) {
   })
 }
 // Per-document outcome in results[i]: status 'updated' | 'error'
-// (error_code 'validation_failed' | 'identity_fields_changed')
+// (error_code 'validation_failed', or 'identity_hash_stale': the stored identity
+// hash is not the one the document's identity produces under to_version; re-hash
+// the namespace (rehashIdentities, below) or create new documents).
+// Versions that declare different identity_fields reject the whole call
+// (HTTP 409, 'identity_fields_changed'), not per document.
 ```
 
 ### Maintenance: Rehashing Identities
@@ -634,13 +652,16 @@ In React, use `useRehashIdentities()` from `@wip/react`.
 Files are stored in an S3-compatible object store (Garage) and tracked in MongoDB. The File-Store is part of the Document-Store service (same port 8004).
 
 ```typescript
-// Upload a file (accepts File or Blob)
+// Upload a file (accepts File or Blob) into a namespace, which is required
 const file = await client.files.uploadFile(myFile, 'report.pdf', {
   description: 'Monthly report',
   tags: ['report', 'monthly'],
   category: 'reports',
   allowed_templates: ['REPORT'],      // restrict which templates can reference this file
-})
+}, 'my-app')
+// Without metadata: uploadFile(myFile, 'report.pdf', undefined, 'my-app')
+// Every other file method takes a trailing namespace for resolving a file
+// synonym; a key that can read several namespaces must pass it.
 // file: FileEntity { file_id, filename, content_type, size_bytes, checksum, ... }
 
 // List files
@@ -671,6 +692,12 @@ await client.files.hardDeleteFile('FILE-001')        // permanent: removes from 
 // Bulk delete
 await client.files.deleteFiles(['FILE-001', 'FILE-002'])
 
+// Bring soft-deleted files back under the same id (no re-upload). Status is
+// 'reactivated', or 'unchanged' for a file that was not deleted; invalid_state
+// (details.rule 'storage_missing') when the bytes are gone — upload them again.
+const back = await client.files.reactivateFile('FILE-001')
+await client.files.reactivateFiles(['FILE-001', 'FILE-002'])
+
 // Find which documents reference a file
 const refs = await client.files.getFileDocuments('FILE-001')
 
@@ -678,8 +705,10 @@ const refs = await client.files.getFileDocuments('FILE-001')
 const orphans = await client.files.listOrphans({ older_than_hours: 24 })
 const dupes = await client.files.findByChecksum('sha256hash')
 const integrity = await client.files.checkIntegrity()
-// integrity.status: 'healthy' | 'warning' | 'error'
-// integrity.issues: [{ type: 'orphan_file' | 'missing_storage' | 'broken_reference', ... }]
+// integrity.status: 'healthy' | 'warning' | 'error' | 'incomplete'
+//   (incomplete: some stored objects could not be checked, nothing worse found)
+// integrity.issues: [{ type: 'orphan_file' | 'missing_storage' | 'broken_reference'
+//                           | 'unreclaimed_file', ... }]
 ```
 
 ---
@@ -705,7 +734,13 @@ await client.registry.updateNamespace('my-app', {
 })
 await client.registry.archiveNamespace('my-app')
 await client.registry.restoreNamespace('my-app')
-await client.registry.deleteNamespace('my-app', 'admin@wip.local')
+const deletion = await client.registry.deleteNamespace('my-app', 'admin@wip.local')
+// deletion.status: 'completed' | 'completed_with_warnings' | 'in_progress'.
+// in_progress means a step was deferred: it is NOT done yet.
+if (deletion.status === 'in_progress') {
+  await client.registry.resumeDeletion('my-app')        // or let the Registry's recovery loop finish it
+}
+const journal = await client.registry.getDeletionStatus('my-app')  // per-step detail (platform admins)
 
 // Initialize the default WIP namespaces (one-time setup)
 await client.registry.initializeWipNamespace()
@@ -745,7 +780,7 @@ await client.registry.mergeEntries({
   deprecated_id: 'E-002',
 })
 
-// Deactivate
+// Deactivate: the entry stops resolving. Needs a privileged key (wip-admins or wip-services).
 await client.registry.deactivateEntry('E-001')
 
 // Browse all entries
@@ -765,7 +800,7 @@ Reporting-Sync maintains a PostgreSQL mirror of MongoDB data via NATS events. Us
 
 ```typescript
 // Health check
-const healthy = await client.reporting.healthCheck()  // returns boolean
+const healthy = await client.reporting.healthCheck()  // true only when status is 'healthy'; degraded is false
 
 // Cross-service search (queries PostgreSQL)
 const results = await client.reporting.search({
@@ -788,16 +823,32 @@ const integrity = await client.reporting.getIntegrityCheck({
 // integrity.issues: [{ type, severity, entity_id, field_path, message }]
 
 // Recent activity
+// namespace is required for a key that can read several namespaces (400 otherwise);
+// the same holds for getTermDocuments and getReferencedBy (a trailing namespace).
 const activity = await client.reporting.getRecentActivity({
   types: 'document,template',
   limit: 20,
+  namespace: 'my-app',
 })
 // activity.activities: [{ type, action, entity_id, timestamp, user, version }]
+// activity.incomplete_sources: entity types whose service could not be read —
+// their activity is missing, not absent. Check it before reading "nothing changed".
 
 // Reference tracking
 const refs = await client.reporting.getEntityReferences('document', 'my-document-id')
 const usedBy = await client.reporting.getReferencedBy('terminology', 'COUNTRY', 50)
-const termDocs = await client.reporting.getTermDocuments('COUNTRY:United States', 100)
+// A term is its id or 'ns:TERMINOLOGY:value' — the 2-part 'COUNTRY:United States' is refused
+const termDocs = await client.reporting.getTermDocuments('my-app:COUNTRY:United States', 100)
+
+// Registered views (see docs/reporting-views.md)
+await client.reporting.registerView('my-app', { name: 'v_open_cases', sql: 'SELECT ...' })
+const views = await client.reporting.listViews('my-app')
+const page = await client.reporting.readViewRows('my-app', 'v_open_cases', {
+  filters: [{ column: 'status', op: 'eq', value: 'open' }],
+  limit: 100,
+})
+// page: { columns, rows, row_count, truncated }, the shape runQuery returns
+await client.reporting.deleteView('my-app', 'v_open_cases')
 ```
 
 ---
@@ -811,10 +862,10 @@ All errors extend `WipError`:
 | Error Class | HTTP Status | When |
 |-------------|------------|------|
 | `WipNotFoundError` | 404 | Entity doesn't exist |
-| `WipValidationError` | 400, 422 | Invalid request data (note: `err.statusCode` always reads 422, even when the server returned 400) |
+| `WipValidationError` | 400, 422 | Invalid request data; `err.statusCode` is the status the server answered, 400 or 422 |
 | `WipConflictError` | 409 | Conflict (rare — most conflicts are per-item in BulkResponse) |
 | `WipAuthError` | 401, 403 | Bad/missing credentials or insufficient permissions |
-| `WipServerError` | 5xx | Server-side error |
+| `WipServerError` | 5xx, or a 2xx whose body is not JSON (`statusCode` is the response's) | Server-side error |
 | `WipNetworkError` | — | Network timeout or connection failure |
 | `WipBulkItemError` | — | Single-item convenience method when the item's `status === "error"` |
 
@@ -894,7 +945,6 @@ const formFields = templateToFormSchema(template)
 // - fileConfig (for file fields: allowedTypes, maxSizeMb, multiple)
 // - validation (pattern, minLength, maxLength, minimum, maximum, enum)
 // - semanticType ('email', 'url', 'latitude', etc.)
-// - children (for object/group fields)
 // - arrayItemType, arrayTerminologyCode (for array/list fields)
 ```
 
@@ -930,12 +980,14 @@ const result = await bulkImport(
     batchSize: 500,            // items per API call (default: 100)
     concurrency: 1,            // parallel batches (default: 1 — safe for Pi)
     continueOnError: true,     // keep going on failures (default: true)
-    onProgress: ({ processed, total, succeeded, failed }) => {
-      console.log(`${processed}/${total} (${failed} errors)`)
+    onProgress: ({ processed, total, succeeded, failed, rejected }) => {
+      console.log(`${processed}/${total} (${failed} errors, ${rejected.length} failed requests)`)
     },
   },
 )
-// result: { processed: 10000, total: 10000, succeeded: 9998, failed: 2 }
+// result: { processed: 10000, total: 10000, succeeded: 9998, failed: 2, rejected: [] }
+// A batch whose request fails is counted in `failed` and listed in `rejected`
+// ({ offset, size, error }); bulkImport resolves either way.
 ```
 
 **Concurrency guidance:**

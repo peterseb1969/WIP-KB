@@ -40,3 +40,4 @@ evidence/
 # Browser tests: the saved login session and run output
 e2e/.auth/
 test-results/
+.mcp.json.refresh
