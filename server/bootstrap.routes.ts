@@ -2,8 +2,10 @@
  * Bootstrap routes — wires the bootstrap library to two HTTP endpoints
  * BootstrapGate consumes.
  *
- *   GET  /server-api/bootstrap/status  → { status: BootstrapStatus }
- *   POST /server-api/bootstrap/run     → SSE stream of BootstrapProgress
+ *   GET  /server-api/bootstrap/status  → { status: BootstrapStatus, http_status?, error?, message? }
+ *   POST /server-api/bootstrap/run     → SSE stream of BootstrapProgress. runBootstrap
+ *        re-checks first and refuses (an `error` event) unless the status is
+ *        needs_bootstrap or incomplete, so a direct POST cannot seed over data.
  *
  * Adapted from templates/bootstrap/bootstrap.routes.ts.template.
  */

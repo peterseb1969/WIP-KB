@@ -14,6 +14,11 @@
  *   - 'check_failed' / 'app_error' → the KB server's own check failed, or the
  *                         KB server did not answer: not WIP's fault + retry
  *   - 'needs_bootstrap' → bootstrap offer with Bootstrap + Check-Again
+ *   - 'incomplete'      → the corpus namespace exists without its bootstrap record
+ *                         and holds no data: an earlier bootstrap stopped partway;
+ *                         offer to finish it (Resume + Check-Again)
+ *   - 'resume_blocked'  → the same, but a namespace holds data: no resume is offered,
+ *                         the server's message says what to do from the console
  *   - 'bootstrapping'   → live SSE progress
  *   - 'error'           → error message + retry
  *
@@ -41,7 +46,7 @@ const SERVER_API = `${import.meta.env.BASE_URL}server-api`
 
 type AppStatus =
   | 'checking' | 'wip_unreachable' | 'wip_key_refused' | 'wip_error' | 'check_failed' | 'app_error'
-  | 'needs_bootstrap' | 'bootstrapping' | 'ready' | 'error'
+  | 'needs_bootstrap' | 'incomplete' | 'resume_blocked' | 'bootstrapping' | 'ready' | 'error'
 
 // The app's key under wip-deploy (the deployer names it app-<manifest name>).
 const APP_KEY_NAME = 'app-wip-kb'
@@ -65,6 +70,8 @@ export function BootstrapGate({ children }: { children: React.ReactNode }) {
   const [progress, setProgress] = useState<BootstrapProgress | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [httpStatus, setHttpStatus] = useState<number | null>(null)
+  // For 'resume_blocked': the server's sentence naming the namespaces and what to do.
+  const [message, setMessage] = useState<string | null>(null)
   // Automatic re-checks of a refused key: when the first refusal was seen, how many
   // re-checks have run, and when the next one is due (null: none scheduled).
   const [refusedSince, setRefusedSince] = useState<number | null>(null)
@@ -87,9 +94,12 @@ export function BootstrapGate({ children }: { children: React.ReactNode }) {
     }
     try {
       if (!res.ok) throw new Error(`the KB server answered HTTP ${res.status}`)
-      const data = (await res.json()) as { status: AppStatus; http_status?: number; error?: string }
+      const data = (await res.json()) as {
+        status: AppStatus; http_status?: number; error?: string; message?: string
+      }
       setHttpStatus(data.http_status ?? null)
       setError(data.error ?? null)
+      setMessage(data.message ?? null)
       setStatus(data.status)
     } catch (e) {
       setError((e as Error).message)
@@ -325,6 +335,55 @@ export function BootstrapGate({ children }: { children: React.ReactNode }) {
             <p className="text-xs text-gray-400 text-center">
               If restoring from backup, do so now and then click "Check Again".
             </p>
+          </div>
+        )}
+
+        {status === 'incomplete' && (
+          <div className="space-y-4">
+            <div className="flex items-start gap-3 rounded-md border border-amber-200 bg-amber-50 p-4">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+              <div>
+                <p className="font-medium text-amber-800">Bootstrap did not finish</p>
+                <p className="mt-1 text-sm text-amber-600">
+                  The <code className="rounded bg-amber-100 px-1">{CORPUS_NS}</code> namespace exists,
+                  but an earlier bootstrap stopped before it was complete, and no data has been written
+                  to it yet. You can finish the bootstrap now, or restore from a backup first (via the
+                  WIP console / <code className="rounded bg-amber-100 px-1">wip-deploy</code>).
+                </p>
+              </div>
+            </div>
+            <div className="flex gap-3">
+              <button
+                onClick={startBootstrap}
+                className="flex flex-1 items-center justify-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700"
+              >
+                <Database className="h-4 w-4" /> Finish bootstrap
+              </button>
+              <button
+                onClick={checkNow}
+                className="flex flex-1 items-center justify-center gap-2 rounded-md bg-gray-100 px-4 py-2 text-sm font-medium hover:bg-gray-200"
+              >
+                <RefreshCw className="h-4 w-4" /> Check Again
+              </button>
+            </div>
+          </div>
+        )}
+
+        {status === 'resume_blocked' && (
+          <div className="space-y-4">
+            <div className="flex items-start gap-3 rounded-md border border-red-200 bg-red-50 p-4">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
+              <div>
+                <p className="font-medium text-red-800">Bootstrap did not finish, and the namespace is in use</p>
+                <p className="mt-1 text-sm text-red-600">{message}</p>
+              </div>
+            </div>
+            <button
+              onClick={checkNow}
+              className="flex w-full items-center justify-center gap-2 rounded-md bg-gray-100 px-4 py-2 text-sm font-medium hover:bg-gray-200"
+            >
+              <RefreshCw className="h-4 w-4" /> Check Again
+            </button>
           </div>
         )}
 

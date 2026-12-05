@@ -13,10 +13,14 @@
  *      an explicit bootstrap offer. We do NOT auto-bootstrap silently.
  *   2. If all configured namespaces DO exist, the app uses them as-is. No schema
  *      reconciliation, no "templates differ" check. Rolling redeploys against
- *      existing namespaces must come up clean.
+ *      existing namespaces must come up clean. The one exception is a bootstrap
+ *      that never finished: the corpus namespace exists without its bootstrap
+ *      record (see checkStatusDetail).
  *   3. On user-initiated bootstrap, write one BOOTSTRAP_RECORD audit doc (in the
  *      corpus namespace — only it carries the template) capturing app version,
  *      timestamp, everything created across both namespaces, and the commit SHA.
+ *      It is written last and is mandatory: its presence is what says the
+ *      bootstrap finished, so a failed record write fails the bootstrap.
  *
  * Restore is NOT an app concern. The bootstrap UI MENTIONS restore as an
  * alternative the user may prefer; it does not provide UI for it.
@@ -184,15 +188,32 @@ function assertBulkSuccess(response: unknown, context: string): void {
 //                     key file refreshes), rotated, or revoked. Not an outage;
 //   wip_error       — WIP answered with another error status (a 5xx, typically);
 //   check_failed    — the check itself failed here, before or after asking WIP (set
-//                     by the route, never by checkStatus).
+//                     by the route, never by checkStatus);
+//   incomplete      — the corpus namespace exists without its bootstrap record and
+//                     holds no data: a bootstrap stopped partway, and may resume;
+//   resume_blocked  — the corpus namespace exists without its bootstrap record but
+//                     holds data: it is in use, and no resume is offered.
 export type BootstrapStatus =
-  | 'unknown' | 'wip_unreachable' | 'wip_key_refused' | 'wip_error' | 'check_failed' | 'needs_bootstrap' | 'ready'
+  | 'unknown' | 'wip_unreachable' | 'wip_key_refused' | 'wip_error' | 'check_failed'
+  | 'needs_bootstrap' | 'incomplete' | 'resume_blocked' | 'ready'
 
-/** A status, with the HTTP status WIP answered and the error, where there was one. */
+/** A status, with the HTTP status WIP answered and the error, where there was one,
+ *  and for 'resume_blocked' the sentence the start page shows. */
 export interface StatusDetail {
   status: BootstrapStatus
   http_status?: number
   error?: string
+  message?: string
+}
+
+/** How a failed WIP call reads on the start page: no answer, a refused key, or another error. */
+function wipFailure(e: unknown): StatusDetail {
+  const http = (e as { status?: number }).status
+  const error = (e as Error).message
+  // wipGet attaches the status only when WIP answered; no status means no answer.
+  if (typeof http !== 'number') return { status: 'wip_unreachable', error }
+  if (http === 401 || http === 403) return { status: 'wip_key_refused', http_status: http, error }
+  return { status: 'wip_error', http_status: http, error }
 }
 
 export interface BootstrapProgress {
@@ -203,9 +224,25 @@ export interface BootstrapProgress {
 }
 
 /**
- * Check if WIP is reachable and whether ALL configured namespaces exist.
- * 'ready' only when every planned namespace is present; if any is missing the
- * app offers bootstrap.
+ * Check whether WIP is reachable and the app's namespaces are bootstrapped.
+ *
+ * - the corpus namespace holds its bootstrap record → 'ready' when every planned
+ *   namespace exists, else 'needs_bootstrap' (the run seeds the missing ones);
+ * - the corpus namespace does not exist            → 'needs_bootstrap';
+ * - it exists without the record, and the planned namespaces hold no data
+ *                                                  → 'incomplete' (resume offered);
+ * - it exists without the record, and they hold data → 'resume_blocked'.
+ *
+ * The record is written last, and only into the corpus namespace, after every
+ * planned namespace is seeded: its presence means the run finished. A namespace
+ * without it was left by a run that stopped partway, and must not read as ready.
+ * We still do NOT check "has the expected templates": that is schema
+ * reconciliation.
+ *
+ * A resume re-posts the seed, and template create is an upsert, so a seed that
+ * differs from a live template would become its new version: a resume is only
+ * offered where nobody has written data yet. "Data" is every document except the
+ * WRITE_POLICY config documents, which the seed itself writes before the record.
  */
 export async function checkStatus(): Promise<BootstrapStatus> {
   return (await checkStatusDetail()).status
@@ -217,17 +254,114 @@ export async function checkStatusDetail(): Promise<StatusDetail> {
   try {
     namespaces = (await wipGet('/api/registry/namespaces')) as Array<{ prefix: string }>
   } catch (e) {
-    const http = (e as { status?: number }).status
-    const error = (e as Error).message
-    // wipGet attaches the status only when WIP answered; no status means no answer.
-    if (typeof http !== 'number') return { status: 'wip_unreachable', error }
-    if (http === 401 || http === 403) return { status: 'wip_key_refused', http_status: http, error }
-    return { status: 'wip_error', http_status: http, error }
+    return wipFailure(e)
   }
 
   const have = new Set(namespaces.map((ns) => ns.prefix))
   const plans = buildPlans()
-  return { status: plans.every((p) => have.has(p.namespace)) ? 'ready' : 'needs_bootstrap' }
+  // buildPlans() always puts the corpus plan, the one carrying the record, first.
+  const corpus = (plans.find((p) => p.audit) ?? plans[0]!).namespace
+  const allPresent = plans.every((p) => have.has(p.namespace))
+  if (!have.has(corpus)) return { status: 'needs_bootstrap' }
+
+  try {
+    if (await hasBootstrapRecord(corpus)) return { status: allPresent ? 'ready' : 'needs_bootstrap' }
+  } catch (e) {
+    return wipFailure(e)
+  }
+
+  const populated: string[] = []
+  for (const p of plans.filter((p) => have.has(p.namespace))) {
+    const n = await countDataDocuments(p.namespace)
+    if (n === null) {
+      // Fail closed: a resume is only offered when emptiness is confirmed.
+      return {
+        status: 'resume_blocked',
+        message:
+          `The bootstrap of '${corpus}' did not finish, and it could not be checked whether ` +
+          `'${p.namespace}' already holds data (the document listing failed). Check that WIP is ` +
+          `healthy, then check again.`,
+      }
+    }
+    if (n > 0) populated.push(`'${p.namespace}' (${n} document${n === 1 ? '' : 's'})`)
+  }
+  if (populated.length) {
+    return {
+      status: 'resume_blocked',
+      message:
+        `The bootstrap of '${corpus}' did not finish (it has no bootstrap record), but ` +
+        `${populated.join(', ')} already ${populated.length === 1 ? 'holds' : 'hold'} data, so it ` +
+        `is in use, not half-built. Resuming would re-post the app's templates over that data. ` +
+        `Repair it from the WIP console: restore a backup, or delete the namespace and bootstrap again.`,
+    }
+  }
+  return { status: 'incomplete' }
+}
+
+// Namespaces bootstrapped before the record value was namespace-prefixed (canonical
+// `kb` among them) carry the literal BOOTSTRAP_RECORD, and have no template under
+// the prefixed value. A template's value is its identity, so they keep it; it is
+// accepted as this app's record, read and written. The lookup is scoped to the
+// corpus namespace, so a record found there was written into it.
+const LEGACY_BOOTSTRAP_RECORD_VALUE = 'BOOTSTRAP_RECORD'
+
+/** The record template of a namespace (prefixed first, then legacy), or null when it has neither. */
+async function recordTemplate(
+  namespace: string,
+  key?: string,
+): Promise<{ template_id: string; version: number } | null> {
+  for (const value of [BOOTSTRAP_RECORD_VALUE, LEGACY_BOOTSTRAP_RECORD_VALUE]) {
+    try {
+      return (await wipGet(
+        `/api/template-store/templates/by-value/${value}?namespace=${namespace}`,
+        key,
+      )) as { template_id: string; version: number }
+    } catch (e) {
+      // 404: no template under this value. Anything else is a failed check, not an absence.
+      if ((e as { status?: number }).status !== 404) throw e
+    }
+  }
+  return null
+}
+
+/** Number of active documents in a namespace, of one template when given. */
+async function countOf(namespace: string, templateId?: string): Promise<number> {
+  const byTemplate = templateId ? `&template_id=${templateId}` : ''
+  // status=active: without it the listing counts soft-deleted documents too, so a
+  // deleted record would still read as a finished bootstrap, and deleted data as use.
+  const docs = (await wipGet(
+    `/api/document-store/documents?namespace=${namespace}${byTemplate}&status=active&page_size=1`,
+  )) as { total?: number; items?: unknown[] }
+  return docs.total ?? docs.items?.length ?? 0
+}
+
+/** Does the namespace hold a bootstrap record? A failed lookup throws. */
+async function hasBootstrapRecord(namespace: string): Promise<boolean> {
+  const tmpl = await recordTemplate(namespace)
+  return tmpl !== null && (await countOf(namespace, tmpl.template_id)) > 0
+}
+
+/**
+ * Documents in a namespace other than the WRITE_POLICY config the seed writes, or
+ * null when the listing fails.
+ */
+async function countDataDocuments(namespace: string): Promise<number | null> {
+  try {
+    const all = await countOf(namespace)
+    if (all === 0) return 0
+    let policies = 0
+    try {
+      const tmpl = (await wipGet(
+        `/api/template-store/templates/by-value/WRITE_POLICY?namespace=${namespace}`,
+      )) as { template_id: string }
+      policies = await countOf(namespace, tmpl.template_id)
+    } catch (e) {
+      if ((e as { status?: number }).status !== 404) throw e
+    }
+    return all - policies
+  } catch {
+    return null
+  }
 }
 
 /** Accumulates everything created across all namespaces for the audit record. */
@@ -238,9 +372,10 @@ interface Created {
 }
 
 /**
- * Run the full bootstrap across all configured namespaces. Calls onProgress for
- * each step. One BOOTSTRAP_RECORD audit doc is written to the corpus namespace
- * at the end, capturing entities created across every namespace.
+ * Run the bootstrap across all configured namespaces, or resume one that stopped
+ * partway. Calls onProgress for each step. One BOOTSTRAP_RECORD audit doc is
+ * written to the corpus namespace at the end, capturing entities created across
+ * every namespace; a failure to write it fails the run.
  */
 export async function runBootstrap(
   onProgress: (p: BootstrapProgress) => void,
@@ -254,18 +389,35 @@ export async function runBootstrap(
   }
 
   try {
-    // Per-namespace use-on-exists (CASE-518 review #3): seed ONLY the namespaces
-    // that don't exist yet. checkStatus offers bootstrap when ANY planned namespace
-    // is missing; without this guard, confirming would re-run the seed against an
-    // already-populated namespace (e.g. an existing canonical `kb`) — re-writing
-    // WRITE_POLICY docs and, since terminology creates use no on_conflict, aborting
-    // on the first `already_exists`. An existing namespace is used as-is.
-    // A failed listing is not "no namespace exists": treating it so would seed
-    // every planned namespace, existing ones included. It fails the bootstrap.
+    // The start page offers a run only for 'needs_bootstrap' and 'incomplete'; the
+    // rest are refused here too, so a direct POST cannot re-post the seed over a
+    // namespace in use. A failed check is not "nothing exists": treating it so
+    // would seed every planned namespace, existing ones included.
+    const current = await checkStatusDetail()
+    if (current.status === 'resume_blocked') throw new Error(current.message)
+    if (current.status === 'ready') {
+      throw new Error(
+        'The bootstrap is already complete: every namespace exists and the bootstrap record is there. ' +
+          'Re-bootstrapping a namespace in use is a WIP console action.',
+      )
+    }
+    if (current.status !== 'needs_bootstrap' && current.status !== 'incomplete') {
+      throw new Error(`Cannot check the namespaces before bootstrapping (${current.status}): ${current.error ?? ''}`)
+    }
+
+    // needs_bootstrap: seed ONLY the namespaces that don't exist yet (CASE-518
+    // review #3). An existing one is in use (canonical `kb`, when only `library`
+    // is missing) and is used as-is.
+    // incomplete: the last run stopped before its record, and the check confirmed
+    // no planned namespace holds data, so every one is seeded again. Each step is
+    // idempotent: namespace PUT upserts, terminologies and terms are created with
+    // on_conflict=validate, duplicate term-relations are skipped, template create
+    // upserts, and WRITE_POLICY docs upsert on their identity (doc_type).
+    const resume = current.status === 'incomplete'
     const nss = (await wipGet('/api/registry/namespaces')) as Array<{ prefix: string }>
     const existing = new Set(nss.map((n) => n.prefix))
     for (const plan of plans) {
-      if (existing.has(plan.namespace)) {
+      if (existing.has(plan.namespace) && !resume) {
         onProgress({
           step: 'skip',
           detail: `[${plan.label}] ${plan.namespace} already exists — using as-is (no re-seed)`,
@@ -273,25 +425,25 @@ export async function runBootstrap(
         })
         continue
       }
+      if (existing.has(plan.namespace)) {
+        onProgress({
+          step: 'resume',
+          detail: `[${plan.label}] ${plan.namespace} exists from a bootstrap that did not finish — completing it`,
+          done: false,
+        })
+      }
       await seedNamespace(plan, onProgress, created)
     }
 
     // BOOTSTRAP_RECORD goes to the corpus namespace (only it carries the
-    // template), recording everything created across both namespaces. Best-effort:
-    // the audit is provenance, not load-bearing, and must not fail the bootstrap
-    // (e.g. if the corpus was skipped as already-existing but lacks the template).
+    // template), recording everything created across both namespaces. It is
+    // written LAST and is not optional: its presence is what checkStatusDetail()
+    // reads as "the bootstrap finished". A run that cannot write it has not
+    // finished, and the next check offers to resume.
     const auditPlan = plans.find((p) => p.audit)
     if (auditPlan) {
       onProgress({ step: 'audit', detail: 'Writing BOOTSTRAP_RECORD audit doc...', done: false })
-      try {
-        await writeBootstrapRecord(auditPlan.namespace, { startedAt, ...created })
-      } catch (err) {
-        onProgress({
-          step: 'audit',
-          detail: `BOOTSTRAP_RECORD skipped (${(err as Error).message})`,
-          done: false,
-        })
-      }
+      await writeBootstrapRecord(auditPlan.namespace, { startedAt, ...created })
     }
 
     onProgress({ step: 'done', detail: 'Bootstrap complete', done: true })
@@ -415,7 +567,9 @@ export async function createCorpusNamespace(
     }
     throw new Error(`seeding '${namespace}' failed at "${lastStep}" — ${left}. Cause: ${msg}`)
   }
-  // Provenance is best-effort, as in runBootstrap: it must not fail a seed that succeeded.
+  // Here the record is best-effort, unlike in runBootstrap: a corpus created from the
+  // CLI is not one of the planned namespaces the start page judges by its record, and
+  // the caller is told (auditWritten) rather than failed after a seed that succeeded.
   let auditWritten = true
   try {
     await writeBootstrapRecord(namespace, { startedAt, ...created }, key)
@@ -468,7 +622,9 @@ async function seedNamespace(
     namespace,
     ...(t.mutable ? { mutable: true } : {}),
   }))
-  const termResult = (await wipPost('/api/def-store/terminologies', termBulk, key)) as {
+  // on_conflict=validate: a terminology an earlier, unfinished run created comes back
+  // 'unchanged' with its id, so a resume continues; one that differs fails the item.
+  const termResult = (await wipPost('/api/def-store/terminologies?on_conflict=validate', termBulk, key)) as {
     results: Array<{ status: string; id: string; error?: string }>
   }
   assertBulkSuccess(termResult, `terminologies create [${plan.label}]`)
@@ -493,7 +649,12 @@ async function seedNamespace(
     if (!termId) continue
 
     progress('terms', `Creating ${terms.length} terms for ${termData.value}...`)
-    const termsResult = await wipPost(`/api/def-store/terminologies/${termId}/terms`, terms, key)
+    // on_conflict=validate, as for terminologies: a term from an earlier run is 'unchanged'.
+    const termsResult = await wipPost(
+      `/api/def-store/terminologies/${termId}/terms?on_conflict=validate`,
+      terms,
+      key,
+    )
     assertBulkSuccess(termsResult, `terms for ${termData.value} [${plan.label}]`)
     totalTerms += terms.length
   }
@@ -659,16 +820,20 @@ async function writeBootstrapRecord(
   },
   key?: string,
 ): Promise<void> {
-  // Resolve the bootstrap-record template_id (and version) first — by the
-  // namespace-prefixed value the seed just created (BOOTSTRAP_RECORD_VALUE).
-  // The /api/document-store/documents endpoint requires template_id —
-  // template_value is not auto-resolved at this surface. Per PoNIF #6,
-  // pass an explicit template_version so the document validates against
-  // the version we just created, not "latest" from cache.
-  const tmpl = (await wipGet(
-    `/api/template-store/templates/by-value/${BOOTSTRAP_RECORD_VALUE}?namespace=${namespace}`,
-    key,
-  )) as { template_id: string; version: number }
+  // Resolve the bootstrap-record template_id (and version) first: the
+  // namespace-prefixed value the seed creates, or in a namespace bootstrapped
+  // before the prefix (canonical `kb`, when a run seeds only a missing `library`)
+  // the legacy BOOTSTRAP_RECORD. The /api/document-store/documents endpoint
+  // requires template_id — template_value is not auto-resolved at this surface.
+  // Per PoNIF #6, pass an explicit template_version so the document validates
+  // against the version we just created, not "latest" from cache.
+  const tmpl = await recordTemplate(namespace, key)
+  if (!tmpl) {
+    throw new Error(
+      `BOOTSTRAP_RECORD write: '${namespace}' has neither a ${BOOTSTRAP_RECORD_VALUE} nor a ` +
+        `${LEGACY_BOOTSTRAP_RECORD_VALUE} template`,
+    )
+  }
 
   const bootstrapId = `bootstrap-${meta.startedAt.replace(/[:.]/g, '-')}`
   const doc = {
