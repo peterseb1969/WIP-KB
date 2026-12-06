@@ -453,7 +453,8 @@ def drift_rows(items: list[dict], origin: str, show, parse) -> list[dict]:
     for it in items:
         d = it.get("data") or {}
         path = str(d.get("path") or "")
-        rel = d.get("path_tail") or (path[len(origin) + 1:] if path.startswith(origin + "/") else path)
+        own = d.get("repo_origin") or origin
+        rel = d.get("path_tail") or (path[len(own) + 1:] if path.startswith(own + "/") else path)
         stored = d.get("content_hash") or hashlib.sha256((d.get("body") or "").encode("utf-8")).hexdigest()
         row = {"paper": d.get("paper_number"), "path": rel, "synced_from_sha": d.get("synced_from_sha"),
                "stored_chars": len(d.get("body") or "")}
@@ -469,8 +470,31 @@ def drift_rows(items: list[dict], origin: str, show, parse) -> list[dict]:
     return rows
 
 
+def _read_documents(filters: list[str], namespace: str | None) -> list[dict]:
+    """Every DOCUMENT matching the filters, all pages."""
+    items: list[dict] = []
+    page = 1
+    while True:
+        payload = read_type("DOCUMENT", filters, namespace, page, 100)
+        if payload is None:
+            print("ERROR: DOCUMENT is not readable on this KB", file=sys.stderr)
+            sys.exit(2)
+        items += payload.get("items") or []
+        if page >= int(payload.get("pages") or 1):
+            return items
+        page += 1
+
+
 def drift(repo: str, rev: str, origin: str | None, namespace: str | None) -> tuple[str, list[dict]]:
-    """Every DOCUMENT copied from one repository, compared with the repo at `rev`."""
+    """Every DOCUMENT copied from one repository, compared with the repo at `rev`.
+
+    The repository is identified by its fingerprint, `repo_id`: its root commits,
+    sorted and comma-joined, the same in every clone and worktree. Selecting by the
+    checkout's directory name instead (`repo_origin`) found no copies from a clone
+    or worktree named anything else, and an empty comparison read as clean.
+    Copies written before `repo_id` existed are added by the `repo_origin` the
+    fingerprinted copies carry, never by the directory name. `origin` given
+    explicitly selects by name alone. Returns (what was selected, rows)."""
     def git(*argv: str) -> subprocess.CompletedProcess:
         return subprocess.run(["git", "-C", repo, *argv], capture_output=True, text=True)
     top = git("rev-parse", "--show-toplevel")
@@ -480,23 +504,22 @@ def drift(repo: str, rev: str, origin: str | None, namespace: str | None) -> tup
     if git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}").returncode != 0:
         print(f"ERROR: {rev!r} is not a commit in {repo}", file=sys.stderr)
         sys.exit(2)
-    origin = origin or Path(top.stdout.strip()).name
-    items: list[dict] = []
-    page = 1
-    while True:
-        payload = read_type("DOCUMENT", [f"repo_origin={origin}"], namespace, page, 100)
-        if payload is None:
-            print("ERROR: DOCUMENT is not readable on this KB", file=sys.stderr)
-            sys.exit(2)
-        items += payload.get("items") or []
-        if page >= int(payload.get("pages") or 1):
-            break
-        page += 1
+    if origin:
+        items = _read_documents([f"repo_origin={origin}"], namespace)
+        label = origin
+    else:
+        fingerprint = ",".join(sorted(git("rev-list", "--max-parents=0", rev).stdout.split()))
+        items = _read_documents([f"repo_id={fingerprint}"], namespace) if fingerprint else []
+        origins = sorted({str((it.get("data") or {}).get("repo_origin") or "") for it in items} - {""})
+        for o in origins:
+            items += [it for it in _read_documents([f"repo_origin={o}"], namespace)
+                      if not (it.get("data") or {}).get("repo_id")]
+        label = " / ".join(origins) or f"repo_id {fingerprint[:12] or '?'}"
 
     def show(rel: str) -> str | None:
         r = git("show", f"{rev}:{rel}")
         return r.stdout if r.returncode == 0 else None
-    return origin, drift_rows(items, origin, show, _parse_frontmatter())
+    return label, drift_rows(items, label, show, _parse_frontmatter())
 
 
 def _format_drift(origin: str, rev: str, rows: list[dict]) -> str:
@@ -869,7 +892,8 @@ def main() -> None:
                                             "with its files at a revision; writes nothing")
     drift_sp.add_argument("--repo", default=".", help="the repository checkout (default: here)")
     drift_sp.add_argument("--rev", default="HEAD", help="the revision to compare with (default HEAD)")
-    drift_sp.add_argument("--origin", help="the copies' repo_origin (default: the checkout's directory name)")
+    drift_sp.add_argument("--origin", help="select copies by repo_origin instead of the checkout's "
+                                           "repo_id (its root commits, the same in every clone)")
     drift_sp.add_argument("--namespace", help="knowledge domain (default: DOCUMENT's home)")
     drift_sp.add_argument("--format", choices=["table", "json"], default="table")
 
@@ -878,6 +902,12 @@ def main() -> None:
     try:
         if args.mode == "drift":
             origin, rows = drift(args.repo, args.rev, args.origin, args.namespace)
+            if not rows:
+                # Nothing compared is not "clean": a gate must not read it as such.
+                print(f"ERROR: no DOCUMENT copies of {origin} found on this KB — nothing was compared. "
+                      f"Wrong repository, or pass --origin <repo_origin> for copies without a repo_id.",
+                      file=sys.stderr)
+                sys.exit(1)
             if args.format == "json":
                 sys.stdout.write(json.dumps({"origin": origin, "rev": args.rev, "rows": rows}, indent=2) + "\n")
             else:

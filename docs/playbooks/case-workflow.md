@@ -688,14 +688,19 @@ To see which copies no longer match their source:
 ```bash
 kbc case-fetch.py drift --repo ../World-in-a-Pie --rev <commit>
 #   --repo    the checkout (default: here)      --rev     default HEAD
-#   --origin  the copies' repo_origin (default: the checkout's directory name)
+#   --origin  select by repo_origin instead (default: the checkout's repo_id,
+#             its root commits — the same in every clone and worktree)
 #   --format  table|json
 ```
 
 It reads each copy's file at `--rev`, splits off the frontmatter as the writer
 does, and compares the result with what is stored. It lists every copy that
 differs (stored revision, size stored → repo) or whose file is gone at that
-revision, writes nothing, and exits 1 when anything drifted.
+revision, writes nothing, and exits 1 when anything drifted. It finds the
+repository's copies by its `repo_id`, so a clone or worktree under any directory
+name finds the same ones, and copies written before `repo_id` existed come in by
+their `repo_origin`. When it finds no copies at all it says so and exits 1:
+nothing compared is never "clean".
 
 ---
 
