@@ -15,10 +15,10 @@ Express server (server/index.ts)
   │                                               wip-proxy-guard.ts refuses everything else)
   ├── kb-gateway.routes.ts  → /server-api/kb/*        (case mint/read, generic POST /write/:type)
   ├── kb-client.routes.ts   → /server-api/kb-client/* (serves the versioned CLI bundle)
-  ├── config.routes.ts      → /server-api/config/*    (admin runtime config, e.g. Anthropic key)
+  ├── config.routes.ts      → /server-api/config/*    (admin runtime config: the askBar's model)
   ├── vocab.routes.ts       → /server-api/vocab/*     (admin: add KB_APP / SESSION_ROLE terms + aliases, seed drift)
   ├── bootstrap.routes.ts   → /server-api/bootstrap/* (status + SSE-streamed run)
-  └── agent.ts (askBar)     → /server-api/ask         (NL query → Anthropic + WIP MCP tools)
+  └── agent.ts (askBar)     → /api/ask                (NL query → configured model + WIP MCP tools)
   ▼
 WIP (MongoDB docs · Postgres reporting/FTS · Registry identity · NATS · MinIO)
 ```
@@ -85,9 +85,11 @@ no cached data crosses domains. The CLI picks a domain with `KB_NAMESPACE` or th
   **View state** (search query, facets, sort, page) lives in **URL params**, so
   searches are shareable/bookmarkable and survive reload. **Local component state**
   is only ephemeral UI (modals open, expanded thread).
-- **askBar** posts the question to `/server-api/ask`; `agent.ts` runs an Anthropic
-  model with WIP's MCP tools (run_report_query / search / document tools), with
-  per-result caps to stay inside the model's context window (the 200k overflow fix).
+- **askBar** posts the question to `/api/ask`; `agent.ts` runs the configured model
+  (Anthropic, or an OpenAI-compatible endpoint; `server/lib/llm*.ts`, one tool loop in
+  `server/lib/agent-loop.ts`) with WIP's MCP tools (run_report_query / search / document
+  tools), clamped to the corpus and Library namespaces, with per-result caps to stay
+  inside the model's context window.
 
 ## Auth (`server/auth.ts`)
 

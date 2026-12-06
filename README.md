@@ -76,7 +76,8 @@ npm run dev          # client (Vite, :5173) + server (Express) concurrently
 | `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | OIDC login. When `OIDC_ISSUER` is unset, auth passes through (apps-only / dev mode). |
 | `ALLOWED_GROUPS` / `ADMIN_GROUPS` | Authz groups; admin gates the Settings config endpoints. |
 | `SESSION_SECRET` / `SESSION_TTL_MINUTES` | Express session. |
-| `ANTHROPIC_API_KEY` / `ANTHROPIC_API_KEY_FILE` | askBar model key. Resolvable at runtime via Settings (override → file → env), CASE-508. |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_API_KEY_FILE` | askBar Anthropic key (runtime Settings → file → env). |
+| `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_MODEL` / `LLM_API_KEY(_FILE)` | askBar on an OpenAI-compatible endpoint instead of Anthropic; `LLM_SETTINGS_FILE` persists a model chosen on Settings. See `.env.example`. |
 | `CLAUDE_MODEL` / `MAX_TURNS` | askBar agent model + turn cap. |
 | `MCP_URL` / `MCP_TRANSPORT` / `MCP_MODULE` / `MCP_PYTHON` / `MCP_CWD` | askBar's MCP client wiring (http to `wip-router:8080/mcp`, or stdio in dev). |
 | `GIT_COMMIT_SHA` / `APP_VERSION` | Baked build stamp (footer); `commit_sha` on the BOOTSTRAP_RECORD. |

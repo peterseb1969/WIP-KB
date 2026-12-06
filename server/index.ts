@@ -109,7 +109,8 @@ router.use('/server-api/kb-ui', kbUiGuard(), (req, _res, next) => {
   next()
 }, kbGatewayRoutes)
 
-// Runtime config (admin-only) — set/rotate the Anthropic key without a redeploy (CASE-508)
+// Runtime config (admin-only) — choose the askBar's model (provider, endpoint,
+// model, key) without a redeploy. CASE-508, CASE-1655.
 router.use('/server-api/config', requireAdmin(), configRoutes)
 
 // Vocabulary curation (admin-only, CASE-828): add a term or an alias to an
@@ -154,7 +155,8 @@ router.post('/api/ask', async (req, res) => {
     res.json(result)
   } catch (err: any) {
     console.error('Ask error:', err)
-    res.status(err.status === 503 ? 503 : 500).json({ error: err.message || 'Internal error' })
+    // 503: no model or no WIP connection yet; 502: the model endpoint failed.
+    res.status(err.status === 503 || err.status === 502 ? err.status : 500).json({ error: err.message || 'Internal error' })
   }
 })
 

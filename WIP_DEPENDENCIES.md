@@ -116,7 +116,8 @@ searchable (verified — see CHANGELOG / CASE-530).
 
 ## External data / integrations
 
-- **Anthropic API** — the askBar's NL-query agent (`@anthropic-ai/sdk`), keyed by
-  `ANTHROPIC_API_KEY[_FILE]` or set at runtime via Settings.
+- **The askBar's model** — Anthropic (`@anthropic-ai/sdk`, the default), keyed by
+  `ANTHROPIC_API_KEY[_FILE]`, or any OpenAI-compatible endpoint with tool calls
+  (`openai`, `LLM_*`), e.g. a local oMLX/Ollama. Chosen by env or at runtime via Settings.
 - **WIP MCP** (`MCP_URL` → `wip-router:8080/mcp`) — the askBar's tool access.
 - No other external APIs; the KB corpus is self-contained.

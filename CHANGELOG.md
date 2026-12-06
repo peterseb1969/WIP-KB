@@ -3,6 +3,25 @@
 Human-readable evolution (one entry per logical change, not per commit). Older work
 than 2026-06-21 is in git history and DESIGN.md's Phase notes.
 
+## 2026-12-06 — The askBar answers through Anthropic or any OpenAI-compatible model (CASE-1655)
+
+- **Added:** the askBar can run on any OpenAI-compatible endpoint with tool calls
+  (oMLX, Ollama, vLLM, LM Studio, a hosted one) as well as Anthropic, the default.
+  The provider layer is ported from the query preset (WIP `60fe6f8a`, guide PAPER-129):
+  `server/lib/llm.ts`, `llm-config.ts` and `agent-loop.ts`, copied unchanged with their
+  tests.
+- **Changed:** Settings → "Assistant model" sets provider, endpoint, model and key at
+  runtime. A change is probed with one completion carrying one tool before it is applied.
+  The admin route is `GET/POST /server-api/config/llm`; `/server-api/config/anthropic-key`
+  is gone.
+- **Kept:** the KB's own behaviour around the shared loop: tool calls stay clamped to
+  the corpus and Library namespaces, each tool result is capped at 24k characters, and
+  a context overflow resets the session with a plain answer.
+- **Unchanged for Anthropic:** `ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEY_FILE` and
+  `CLAUDE_MODEL` keep working. A model failure answers 502 instead of 500.
+- **Not yet:** a change on Settings survives a restart only with `LLM_SETTINGS_FILE` on a
+  persistent mount, which the deployed manifest does not declare yet.
+
 ## 2026-12-04 — The client cache is never missing, partial or another instance's (CASE-1563)
 
 - **Fixed (client 5.8.1):** the runner refreshed the cache with `rm -rf` and then
