@@ -651,6 +651,38 @@ Exit 1 if the type is unknown or has no read route; exit 2 on transport failure.
 
 ---
 
+## Repository documents — the revision a copy is taken from, and drift (CASE-1643)
+
+A `DOCUMENT` (`PAPER-<n>`) is a copy of a file in a repository; the repository
+stays the source. Every copy records the commit it was taken from:
+
+```bash
+kbc kb-write.py DOCUMENT docs/wip-guide.md --field path=World-in-a-Pie/docs/wip-guide.md \
+    --field repo_origin=World-in-a-Pie --field repo_id=<id> --field kind=guide
+# synced_from_sha = HEAD of the file's checkout
+```
+
+The write is refused when HEAD does not describe the copy or nobody else can
+check it out: the file is untracked or has uncommitted changes, HEAD is on no
+remote branch, or the file is outside a git checkout. Commit and push first, or
+name the revision with `--field synced_from_sha=<commit>`.
+
+To see which copies no longer match their source:
+
+```bash
+kbc case-fetch.py drift --repo ../World-in-a-Pie --rev <commit>
+#   --repo    the checkout (default: here)      --rev     default HEAD
+#   --origin  the copies' repo_origin (default: the checkout's directory name)
+#   --format  table|json
+```
+
+It reads each copy's file at `--rev`, splits off the frontmatter as the writer
+does, and compares the result with what is stored. It lists every copy that
+differs (stored revision, size stored → repo) or whose file is gone at that
+revision, writes nothing, and exits 1 when anything drifted.
+
+---
+
 ## Edges — attach and inspect cross-links (CASE-630)
 
 Cross-links live in the graph, not in prose. A response that concerns another

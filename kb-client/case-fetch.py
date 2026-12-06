@@ -37,8 +37,10 @@ Env: see kb_client_core (KB_BASE_URL / KB_API_KEY_FILE / KB_PREFER_LOCAL / …).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import subprocess
 import sys
 import urllib.parse
 from pathlib import Path
@@ -400,6 +402,91 @@ def read_type(type_: str, filters: list[str], namespace: str | None,
     return gw_get(f"/read/{urllib.parse.quote(type_, safe='')}?" + urllib.parse.urlencode(params))
 
 
+def _parse_frontmatter():
+    """kb-write.py's own parser. A DOCUMENT stores the file's body with its
+    frontmatter removed, and content_hash is taken over that body, so the drift
+    check must split a repo file exactly as the writer does: a second parser could
+    disagree with it and report every paper with frontmatter as drifted."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("kb_write", Path(__file__).with_name("kb-write.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod.parse_frontmatter
+
+
+def drift_rows(items: list[dict], origin: str, show, parse) -> list[dict]:
+    """Compare stored DOCUMENT copies with their source files.
+
+    `show(rel)` returns the file's text at the chosen revision, or None when it does
+    not exist there; `parse(text)` is the writer's frontmatter split. A copy is
+    `same` when the body the writer would store from that file hashes to the
+    stored content_hash, `differs` otherwise, and `missing` when the file is gone.
+    Trailing newlines are not drift: older writers kept the file's final newline,
+    which today's parser drops, so those copies match their source but not its hash."""
+    rows = []
+    for it in items:
+        d = it.get("data") or {}
+        path = str(d.get("path") or "")
+        rel = d.get("path_tail") or (path[len(origin) + 1:] if path.startswith(origin + "/") else path)
+        stored = d.get("content_hash") or hashlib.sha256((d.get("body") or "").encode("utf-8")).hexdigest()
+        row = {"paper": d.get("paper_number"), "path": rel, "synced_from_sha": d.get("synced_from_sha"),
+               "stored_chars": len(d.get("body") or "")}
+        text = show(rel)
+        if text is None:
+            row.update(status="missing", repo_chars=None)
+        else:
+            body = parse(text)[1]
+            same = (hashlib.sha256(body.encode("utf-8")).hexdigest() == stored
+                    or body.rstrip("\n") == (d.get("body") or "").rstrip("\n"))
+            row.update(status="same" if same else "differs", repo_chars=len(body))
+        rows.append(row)
+    return rows
+
+
+def drift(repo: str, rev: str, origin: str | None, namespace: str | None) -> tuple[str, list[dict]]:
+    """Every DOCUMENT copied from one repository, compared with the repo at `rev`."""
+    def git(*argv: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", repo, *argv], capture_output=True, text=True)
+    top = git("rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        print(f"ERROR: {repo} is not a git checkout", file=sys.stderr)
+        sys.exit(2)
+    if git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}").returncode != 0:
+        print(f"ERROR: {rev!r} is not a commit in {repo}", file=sys.stderr)
+        sys.exit(2)
+    origin = origin or Path(top.stdout.strip()).name
+    items: list[dict] = []
+    page = 1
+    while True:
+        payload = read_type("DOCUMENT", [f"repo_origin={origin}"], namespace, page, 100)
+        if payload is None:
+            print("ERROR: DOCUMENT is not readable on this KB", file=sys.stderr)
+            sys.exit(2)
+        items += payload.get("items") or []
+        if page >= int(payload.get("pages") or 1):
+            break
+        page += 1
+
+    def show(rel: str) -> str | None:
+        r = git("show", f"{rev}:{rel}")
+        return r.stdout if r.returncode == 0 else None
+    return origin, drift_rows(items, origin, show, _parse_frontmatter())
+
+
+def _format_drift(origin: str, rev: str, rows: list[dict]) -> str:
+    bad = [r for r in rows if r["status"] != "same"]
+    out = [f"DOCUMENT copies of {origin} against {rev}: {len(rows)} checked, "
+           f"{len(rows) - len(bad)} same, {sum(r['status'] == 'differs' for r in rows)} differ, "
+           f"{sum(r['status'] == 'missing' for r in rows)} missing", ""]
+    if bad:
+        out += ["| paper | status | stored revision | chars stored → repo | path |", "|---|---|---|---|---|"]
+        for r in sorted(bad, key=lambda r: (r["status"], r["path"])):
+            sha = (r["synced_from_sha"] or "none")[:8]
+            size = f"{r['stored_chars']} → {r['repo_chars'] if r['repo_chars'] is not None else '—'}"
+            out.append(f"| PAPER-{r['paper']} | {r['status']} | {sha} | {size} | {r['path']} |")
+    return "\n".join(out) + "\n"
+
+
 def search_docs(q: str, type_: str | None, mode: str, limit: int,
                 namespace: str | None = None, project: str | None = None) -> dict | None:
     """GET /search — full-text search across a knowledge domain plus the library,
@@ -748,9 +835,25 @@ def main() -> None:
                          help="rows per page (default 50, cap 100)")
     read_sp.add_argument("--format", choices=["table", "json"], default="table")
 
+    drift_sp = sub.add_parser("drift", help="compare a repository's DOCUMENT copies (PAPER-<n>) "
+                                            "with its files at a revision; writes nothing")
+    drift_sp.add_argument("--repo", default=".", help="the repository checkout (default: here)")
+    drift_sp.add_argument("--rev", default="HEAD", help="the revision to compare with (default HEAD)")
+    drift_sp.add_argument("--origin", help="the copies' repo_origin (default: the checkout's directory name)")
+    drift_sp.add_argument("--namespace", help="knowledge domain (default: DOCUMENT's home)")
+    drift_sp.add_argument("--format", choices=["table", "json"], default="table")
+
     args = ap.parse_args()
 
     try:
+        if args.mode == "drift":
+            origin, rows = drift(args.repo, args.rev, args.origin, args.namespace)
+            if args.format == "json":
+                sys.stdout.write(json.dumps({"origin": origin, "rev": args.rev, "rows": rows}, indent=2) + "\n")
+            else:
+                sys.stdout.write(_format_drift(origin, args.rev, rows))
+            # 1 when any copy differs from its source, so a gate can act on it.
+            sys.exit(1 if any(r["status"] != "same" for r in rows) else 0)
         if args.mode == "case":
             try:
                 case_num, seq = parse_case_handle(args.identifier)

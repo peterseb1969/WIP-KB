@@ -590,6 +590,12 @@ def build_records(type_: str, args: argparse.Namespace) -> tuple[dict, list]:
         if body and "body" not in data:
             data["body"] = body
     data.update(fields)  # explicit --field always wins
+    # A DOCUMENT copy records the commit it was taken from; stdin has no file to ask.
+    if type_ == "DOCUMENT" and not data.get("synced_from_sha"):
+        if args.file == "-":
+            raise SystemExit("ERROR: DOCUMENT from stdin has no file to read a revision from — "
+                             "pass --field synced_from_sha=<commit>")
+        data["synced_from_sha"] = document_revision(args.file)
     if fm.get("continues_from"):
         edges.append({"type": "CONTINUES_FROM", "target_type": "SESSION", "target_key": str(fm["continues_from"]).strip()})
     if fm.get("responds_to"):
@@ -803,6 +809,33 @@ _HASH_RE = re.compile(r"(?<![0-9A-Za-z-])[0-9a-f]{7,40}(?![0-9A-Za-z-])")
 
 def _git(repo: str, *argv: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", repo, *argv], capture_output=True, text=True)
+
+
+def document_revision(path: str) -> str:
+    """The commit a DOCUMENT copy is taken from, recorded as `synced_from_sha`.
+
+    A copy without its revision cannot be compared with its source: nobody can tell
+    which commit it reflects, so drift stays invisible until someone diffs every
+    copy by hand (CASE-1643: 0 of 107 copies carried one). HEAD describes the copy
+    only when the file is tracked and unchanged against it, and only a commit on a
+    remote branch is one another reader can check out. Anything else is refused,
+    with the explicit `--field synced_from_sha=<commit>` as the way past it.
+    """
+    full = os.path.abspath(path)
+    repo = os.path.dirname(full)
+    how = "pass --field synced_from_sha=<commit> to name the revision yourself"
+    if _git(repo, "rev-parse", "--is-inside-work-tree").returncode != 0:
+        raise SystemExit(f"ERROR: DOCUMENT: {path} is not in a git checkout, so its revision is unknown — {how}")
+    if _git(repo, "ls-files", "--error-unmatch", "--", full).returncode != 0:
+        raise SystemExit(f"ERROR: DOCUMENT: {path} is not tracked by git — commit it first, or {how}")
+    if _git(repo, "status", "--porcelain", "--", full).stdout.strip():
+        raise SystemExit(f"ERROR: DOCUMENT: {path} has uncommitted changes, so HEAD does not describe "
+                         f"what would be stored — commit and push it first, or {how}")
+    sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    if not _git(repo, "branch", "-r", "--contains", sha).stdout.strip():
+        raise SystemExit(f"ERROR: DOCUMENT: HEAD ({sha[:12]}) is on no remote branch, so no other reader "
+                         f"can check out the revision this copy records — push first, or {how}")
+    return sha
 
 
 def check_implement_hashes(body: str, repo: str) -> list[str]:

@@ -287,9 +287,10 @@ function buildSynonym(cfg: { prefix?: string; synonymTemplate?: string; numberFi
 //
 // Computed here, over the body the KB actually stores, rather than requiring
 // writers to send one — every writer gets the guard, including the browser, and
-// nothing has to be rolled out first. A git blob id (`git hash-object`) is the
-// better key for comparing against a file ON DISK and belongs in
-// `synced_from_sha`, which is a separate question from this one.
+// nothing has to be rolled out first. Which revision of its source file a copy
+// was taken from is a separate question: `synced_from_sha` holds that commit,
+// which the writer records (kb-write.py document_revision), and `case-fetch.py
+// drift` compares copies with the files at any revision.
 const CONTENT_HASHED_TYPES = new Set(['DOCUMENT'])
 
 function contentHash(body: unknown): string | null {
