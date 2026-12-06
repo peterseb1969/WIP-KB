@@ -47,8 +47,9 @@ lacks it gets one from its owner:
   a corpus that does not have the vocabulary yet.
 - **bootstrapgate** — the start page's panels, each driven by answering the app's
   own status call in the browser (nothing reaches WIP): a refused key names
-  `app-wip-kb` and recovers by its own re-check, a WIP error and the KB server's
-  own failure are not shown as "unreachable", a bootstrap that did not finish
+  `app-wip-kb` and recovers by its own re-check, so does an error answer from WIP
+  (the 503 a deploy causes), a WIP error and the KB server's own failure are not
+  shown as "unreachable", a bootstrap that did not finish
   offers to finish it (never clicked), and a namespace in use without its record
   shows the server's reason and offers no resume.
 - **corpora** — with more than one knowledge base visible to the app: the

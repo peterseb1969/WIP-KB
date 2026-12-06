@@ -10,7 +10,9 @@
  *                         re-checked on its own with backoff for a few minutes, since
  *                         a just-issued key can take that long to be accepted, then
  *                         settles on a retry button
- *   - 'wip_error'       → "WIP answered with an error" + its HTTP status + retry
+ *   - 'wip_error'       → "WIP answered with an error" + its HTTP status: re-checked
+ *                         on its own like a refused key (a deploy makes WIP answer
+ *                         503 for a minute or so), then settles on a retry button
  *   - 'check_failed' / 'app_error' → the KB server's own check failed, or the
  *                         KB server did not answer: not WIP's fault + retry
  *   - 'needs_bootstrap' → bootstrap offer with Bootstrap + Check-Again
@@ -51,10 +53,15 @@ type AppStatus =
 // The app's key under wip-deploy (the deployer names it app-<manifest name>).
 const APP_KEY_NAME = 'app-wip-kb'
 
-// A refused key is re-checked on its own: 5 s, doubling to at most 30 s, for about
-// five minutes from the first refusal. After that the page waits for Retry.
-const KEY_RETRY_WINDOW_MS = 5 * 60_000
-function keyRetryDelay(attempt: number): number {
+// A refused key and an error answer from WIP are re-checked on their own: 5 s,
+// doubling to at most 30 s, for about five minutes from the first failure. After
+// that the page waits for Retry. A just-added app key can take minutes to be
+// accepted, and right after a deploy WIP answers 503 for a minute or so while its
+// services re-confirm keys with the Registry; either would otherwise stop every
+// page load until someone clicks. The panel and its error stay on screen meanwhile.
+const AUTO_RECHECK: ReadonlySet<AppStatus> = new Set<AppStatus>(['wip_key_refused', 'wip_error'])
+const RECHECK_WINDOW_MS = 5 * 60_000
+function recheckDelay(attempt: number): number {
   return Math.min(5_000 * 2 ** attempt, 30_000)
 }
 
@@ -72,9 +79,9 @@ export function BootstrapGate({ children }: { children: React.ReactNode }) {
   const [httpStatus, setHttpStatus] = useState<number | null>(null)
   // For 'resume_blocked': the server's sentence naming the namespaces and what to do.
   const [message, setMessage] = useState<string | null>(null)
-  // Automatic re-checks of a refused key: when the first refusal was seen, how many
+  // Automatic re-checks (AUTO_RECHECK): when the first failure was seen, how many
   // re-checks have run, and when the next one is due (null: none scheduled).
-  const [refusedSince, setRefusedSince] = useState<number | null>(null)
+  const [failingSince, setFailingSince] = useState<number | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [nextAt, setNextAt] = useState<number | null>(null)
   const [now, setNow] = useState(() => Date.now())
@@ -109,7 +116,7 @@ export function BootstrapGate({ children }: { children: React.ReactNode }) {
 
   // A manual check (Retry, Check Again) starts a fresh retry window.
   const checkNow = useCallback(() => {
-    setRefusedSince(null)
+    setFailingSince(null)
     setAttempt(0)
     setNextAt(null)
     checkStatus()
@@ -117,13 +124,15 @@ export function BootstrapGate({ children }: { children: React.ReactNode }) {
 
   useEffect(() => { checkStatus() }, [checkStatus])
 
-  // While the key is refused, schedule the next automatic re-check, within the window.
+  // While the key is refused or WIP answers with an error, schedule the next
+  // automatic re-check, within the window. One window covers the whole episode, even
+  // when a re-check moves between the two statuses.
   useEffect(() => {
-    if (status !== 'wip_key_refused') { setNextAt(null); return }
-    const since = refusedSince ?? Date.now()
-    if (refusedSince === null) setRefusedSince(since)
-    if (Date.now() - since >= KEY_RETRY_WINDOW_MS) { setNextAt(null); return }
-    const due = Date.now() + keyRetryDelay(attempt)
+    if (!AUTO_RECHECK.has(status)) { setNextAt(null); return }
+    const since = failingSince ?? Date.now()
+    if (failingSince === null) setFailingSince(since)
+    if (Date.now() - since >= RECHECK_WINDOW_MS) { setNextAt(null); return }
+    const due = Date.now() + recheckDelay(attempt)
     setNextAt(due)
     const t = setTimeout(() => { setAttempt((a) => a + 1); checkStatus(true) }, due - Date.now())
     return () => clearTimeout(t)
@@ -137,8 +146,8 @@ export function BootstrapGate({ children }: { children: React.ReactNode }) {
     return () => clearInterval(t)
   }, [nextAt])
   const secondsLeft = nextAt === null ? null : Math.max(0, Math.ceil((nextAt - now) / 1000))
-  // The window ran out: no re-check is scheduled for a refusal already seen.
-  const gaveUp = refusedSince !== null && nextAt === null
+  // The window ran out: no re-check is scheduled for a failure already seen.
+  const gaveUp = failingSince !== null && nextAt === null
 
   const startBootstrap = useCallback(async () => {
     setStatus('bootstrapping')
@@ -265,17 +274,25 @@ export function BootstrapGate({ children }: { children: React.ReactNode }) {
               <div>
                 <p className="font-medium text-red-800">WIP answered with an error{httpStatus ? ` (HTTP ${httpStatus})` : ''}</p>
                 <p className="mt-1 text-sm text-red-600">
-                  WIP is reachable and accepted the key, but failed to answer the check. A WIP service
-                  may be starting or unhealthy; check the install's status.
+                  WIP is reachable and accepted the key, but failed to answer the check. Right after
+                  a deploy this lasts a minute or so while WIP's services start; if it persists, a WIP
+                  service is unhealthy: check the install's status.
                 </p>
                 {error && <p className="mt-1 break-words font-mono text-xs text-red-500">{error}</p>}
               </div>
             </div>
+            {secondsLeft !== null ? (
+              <p className="flex items-center justify-center gap-2 text-sm text-gray-500">
+                <Loader2 className="h-4 w-4 animate-spin" /> Checking again in {secondsLeft} s…
+              </p>
+            ) : gaveUp ? (
+              <p className="text-center text-xs text-gray-400">Stopped checking on its own after a few minutes.</p>
+            ) : null}
             <button
               onClick={checkNow}
               className="flex w-full items-center justify-center gap-2 rounded-md bg-gray-100 px-4 py-2 text-sm font-medium hover:bg-gray-200"
             >
-              <RefreshCw className="h-4 w-4" /> Retry
+              <RefreshCw className="h-4 w-4" /> Retry now
             </button>
           </div>
         )}

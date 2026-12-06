@@ -48,6 +48,29 @@ test('an error status from WIP is not "unreachable"', async ({ page }) => {
   await expect(page.getByText('WIP is unreachable')).toHaveCount(0)
 })
 
+test('an error from WIP right after a deploy is re-checked on its own, and recovers', async ({ page }) => {
+  test.setTimeout(45_000)
+  // WIP answers 503 for the first 3 s (as it does while its services re-confirm
+  // keys after a deploy), then the real answer: only an automatic re-check sees it.
+  let first = 0
+  await page.route(STATUS, async (route) => {
+    first ||= Date.now()
+    if (Date.now() - first < 3_000) {
+      return route.fulfill({ json: { status: 'wip_error', http_status: 503,
+        error: 'WIP GET /api/template-store/templates/by-value/KB_BOOTSTRAP_RECORD?namespace=kb: 503 Service Unavailable' } })
+    }
+    return route.continue()
+  })
+  const t0 = Date.now()
+  await page.goto('')
+  await expect(page.getByText('WIP answered with an error (HTTP 503)')).toBeVisible()
+  await expect(page.getByText(/Checking again in \d+ s/)).toBeVisible()
+  await expect(page.getByText('WIP answered with an error (HTTP 503)')).toBeHidden({ timeout: 15_000 })
+  await expect(page.getByRole('link', { name: /ready to implement|open/ }).first()).toBeVisible({ timeout: 15_000 })
+  // No click happened, so the recovery was the scheduled re-check (about 5 s in).
+  expect(Date.now() - t0).toBeGreaterThan(4_000)
+})
+
 test("the KB server's own failure is not blamed on WIP", async ({ page }) => {
   await answerStatus(page, [500])
   await page.goto('')
