@@ -33,13 +33,14 @@ def kbc(*argv: str) -> subprocess.CompletedProcess:
     return subprocess.run(["kbc", *argv], capture_output=True, text=True)
 
 
-def read_all_flags() -> list[dict]:
+def read_all(type_: str) -> list[dict]:
+    """Every document of a type, all pages, through the typed read."""
     items: list[dict] = []
     page = 1
     while True:
-        r = kbc("case-fetch.py", "read", "FLAG_RECORD", "--page", str(page), "--page-size", "100", "--format", "json")
+        r = kbc("case-fetch.py", "read", type_, "--page", str(page), "--page-size", "100", "--format", "json")
         if r.returncode != 0:
-            sys.exit(f"ERROR: reading FLAG_RECORD failed: {r.stderr.strip()}")
+            sys.exit(f"ERROR: reading {type_} failed: {r.stderr.strip()}")
         d = json.loads(r.stdout)
         items += d.get("items") or []
         if page >= int(d.get("pages") or 1):
@@ -47,13 +48,10 @@ def read_all_flags() -> list[dict]:
         page += 1
 
 
-def has_edge(flag_id: str) -> bool:
-    r = kbc("case-fetch.py", "edges", flag_id, "--format", "json")
-    if r.returncode != 0:
-        sys.exit(f"ERROR: reading the edges of {flag_id} failed: {r.stderr.strip()}")
-    rels = (json.loads(r.stdout).get("relationships") or {}).get("items") or []
-    return any(e.get("template_value") == "FLAGGED_FROM"
-               and (e.get("data") or {}).get("source_ref") == flag_id for e in rels)
+def flags_with_edge() -> set[str]:
+    """The flags that are the source of a FLAGGED_FROM edge. One paged read of the
+    edge documents, rather than an edge lookup per flag (about a second each)."""
+    return {str((e.get("data") or {}).get("source_ref")) for e in read_all("FLAGGED_FROM")}
 
 
 def main() -> int:
@@ -61,8 +59,9 @@ def main() -> int:
     ap.add_argument("--apply", action="store_true", help="write the missing edges (default: dry run)")
     args = ap.parse_args()
 
-    flags = read_all_flags()
-    missing = [f for f in flags if not has_edge(f["document_id"])]
+    flags = read_all("FLAG_RECORD")
+    linked = flags_with_edge()
+    missing = [f for f in flags if f["document_id"] not in linked]
     print(f"{len(flags)} flags, {len(missing)} without a FLAGGED_FROM edge"
           + ("" if args.apply else " (dry run: nothing written)"))
     failed = 0
