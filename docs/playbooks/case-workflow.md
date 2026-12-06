@@ -745,6 +745,23 @@ kbc case-fetch.py flags --target-yac FRanC --target-type CASE_RECORD --format js
 # rows carry flag_id + target.case_number — everything a dispatcher needs
 ```
 
+**Raising a flag from an agent (CASE-1654).** Write the record; the gateway adds
+its FLAGGED_FROM edge from `flagged_document` (a document ID or `CASE-<n>`), so
+the flag shows on that document's page and can be withdrawn there:
+
+```bash
+kbc kb-write.py FLAG_RECORD --json '{"flag_type": "respond", "kind": "respond",
+  "flagged_document": "CASE-1650", "target_yac": "BE-YAC",
+  "title": "Flag → BE-YAC: respond — CASE-1650", "body": "<why>", "doc_status": "published"}'
+# -> created (<flag_id>)  edges: FLAGGED_FROM→CASE-1650=linked
+```
+
+The answer's `edges` reports that edge like any other (`linked`,
+`target_not_found`, `error`), and exit 3 means the flag was written but its edge
+was not: retry the edge alone with `kbc kb-write.py EDGE FLAGGED_FROM <flag_id>
+<document>`. Flags written before the gateway did this get theirs from
+`tools/backfill-flag-edges.py` (in the KB repository).
+
 **Lifecycle contract:** `doc_status: published` = pending dispatch (the
 default filter). After dispatching, mark the flag consumed so the poller
 never re-triggers it:

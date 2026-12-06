@@ -28,6 +28,7 @@ import { identityValue } from './lib/identity-value.js'
 import { applyHistory, sqlAnswersOwner, sqlOwnerAnswer, sqlQuestions, summariseThread, type ThreadEntry } from './lib/case-thread.js'
 import { resolveWipKey } from './lib/wip-key.js'
 import { listVersions, parseVersion, readVersion, singleDocument } from './lib/doc-versions.js'
+import { FLAG_EDGE, derivedFlagTarget } from './lib/flag-edge.js'
 import { MATCH_PAGE_SIZE, describeMatch, matchFilters, resolveMatch, validateMatch } from './lib/patch-match.js'
 import { holds, lapsedBlockers, leaseUntil, sqlHolds, sqlLapsed, staleLapsed, verdict, type Claim, type ClaimRule } from './lib/claims.js'
 
@@ -901,7 +902,11 @@ router.post('/write/:type', async (req, res) => {
     }
     const w = await genericWrite(type, data, { metadata: b.metadata, ns, key })
     const edgeResults = edges.length ? await applyEdges(w.document_id, edges, ns, key) : []
-    res.json({ type, ...w, ...(edges.length ? { edges: edgeResults } : {}) })
+    // A flag gets its FLAGGED_FROM edge even when the writer did not ask for one:
+    // the doc page lists flags by that edge. Reported like any edge, never fatal.
+    const flagTarget = derivedFlagTarget(type, data, edges)
+    if (flagTarget) edgeResults.push(await derivedFlagEdge(w.document_id, flagTarget, ns, key))
+    res.json({ type, ...w, ...(edgeResults.length ? { edges: edgeResults } : {}) })
   } catch (e) {
     res.status(errStatus(e)).json({ error: (e as Error).message })
   }
@@ -1025,6 +1030,22 @@ router.get('/read/:type', async (req, res) => {
 // write path's edge intents use (CASE-669 — the read path previously
 // covered only synonyms, making session ids unresolvable despite being
 // documented handles).
+// The FLAGGED_FROM edge (flag → flagged document) a FLAG_RECORD gets from the
+// gateway when its writer did not pass one (see server/lib/flag-edge.ts). The
+// target is a document ID or a handle such as CASE-<n>; an unresolvable one, or a
+// rejected edge, is reported per edge and does not fail the flag's write.
+async function derivedFlagEdge(flagId: string, target: string, ns: string, key: string): Promise<AnyObj> {
+  const base = { type: FLAG_EDGE, target_key: target, derived: true }
+  try {
+    const targetId = await resolveHandle(target, ns, key)
+    if (!targetId) return { ...base, status: 'target_not_found' }
+    await writeEdge(FLAG_EDGE, flagId, targetId, ns, key)
+    return { ...base, status: 'linked' }
+  } catch (err) {
+    return { ...base, status: 'error', error: (err as Error).message }
+  }
+}
+
 async function resolveHandle(handle: string, ns: string, key: string): Promise<string | null> {
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(handle)) return handle
   const d = await wipReq('POST', '/api/registry/entries/lookup/by-key', key, [{
