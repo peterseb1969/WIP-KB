@@ -27,6 +27,7 @@ import { createCorpusNamespace, NamespaceNotReserved } from './lib/bootstrap.js'
 import { identityValue } from './lib/identity-value.js'
 import { applyHistory, sqlAnswersOwner, sqlOwnerAnswer, sqlQuestions, summariseThread, type ThreadEntry } from './lib/case-thread.js'
 import { resolveWipKey } from './lib/wip-key.js'
+import { listVersions, parseVersion, readVersion, singleDocument } from './lib/doc-versions.js'
 import { MATCH_PAGE_SIZE, describeMatch, matchFilters, resolveMatch, validateMatch } from './lib/patch-match.js'
 import { holds, lapsedBlockers, leaseUntil, sqlHolds, sqlLapsed, staleLapsed, verdict, type Claim, type ClaimRule } from './lib/claims.js'
 
@@ -918,7 +919,9 @@ router.post('/write/:type', async (req, res) => {
 // so DOCUMENT (papers) and Library-owned types land in the right namespace. Rows are
 // returned raw — no shaping. Default read-allowed for every real type; a per-type read
 // policy is a knob to add THEN if a type ever needs restricted reads, not now.
-const READ_RESERVED = new Set(['namespace', 'page', 'page_size'])
+// `version=N` reads one earlier version, `versions=1` lists them (CASE-1645): both
+// need the filters to match exactly one document.
+const READ_RESERVED = new Set(['namespace', 'page', 'page_size', 'version', 'versions'])
 router.get('/read/:type', async (req, res) => {
   const key = callerKey(req, res)
   if (!key) return
@@ -971,6 +974,26 @@ router.get('/read/:type', async (req, res) => {
       filters.push({ field: `data.${k}`, operator: 'in', value: [s, s === 'true'] })
     else
       filters.push({ field: `data.${k}`, operator: 'eq', value: String(v) })
+  }
+  const wantVersion = req.query.version !== undefined
+  const wantList = req.query.versions !== undefined
+  if (wantVersion || wantList) {
+    const n = wantVersion ? parseVersion(req.query.version) : null
+    if (wantVersion && n === null) return res.status(400).json({ error: 'version must be a positive integer' })
+    try {
+      const d = await wipReq('POST', `/api/document-store/documents/query?namespace=${ns}`, key,
+        { template_id: type, filters, page: 1, page_size: 10 })
+      const what = `${type} with ${filters.length ? 'these filters' : 'no filters'} in ${ns}`
+      const one = singleDocument(d.items || [], Number(d.total || 0), what)
+      if ('refused' in one) return res.status(one.refused.status).json(one.refused.body)
+      const get = (path: string) => wipReq('GET', path, key)
+      const a = n !== null
+        ? await readVersion(get, type, ns, one.doc, n)
+        : await listVersions(get, type, ns, one.doc)
+      return res.status(a.status).json(a.body)
+    } catch (e) {
+      return res.status(errStatus(e)).json({ error: (e as Error).message })
+    }
   }
   try {
     const d = await wipReq('POST', `/api/document-store/documents/query?namespace=${ns}`, key,

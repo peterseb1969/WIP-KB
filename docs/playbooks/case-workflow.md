@@ -649,6 +649,22 @@ kbc case-fetch.py read YAC_MEMORY --format json
 
 Exit 1 if the type is unknown or has no read route; exit 2 on transport failure.
 
+**Earlier versions (CASE-1645).** Every version of a document is kept: a sync that
+replaces a copy leaves the text a case cited as an earlier version. When the
+filters match exactly one document:
+
+```bash
+kbc case-fetch.py read DOCUMENT --filter paper_number=126 --versions    # newest first
+kbc case-fetch.py read DOCUMENT --filter paper_number=126 --version 3   # that version, in full
+```
+
+The listing shows each version's number, time and writer, and for a `DOCUMENT`
+the commit it was copied from (`synced_from_sha`; at most the 25 newest, and it
+says when older ones are left out). Filters that match no document, or several
+(the error names them), and a version that does not exist exit 1 with the reason.
+A version can carry the same content as the one before it: a write onto a newer
+template version first moves the document to it.
+
 ---
 
 ## Repository documents — the revision a copy is taken from, and drift (CASE-1643)

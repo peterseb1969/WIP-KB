@@ -385,21 +385,47 @@ def _emit_rows(rows: list[dict], fmt: str, table: str) -> None:
 
 
 def read_type(type_: str, filters: list[str], namespace: str | None,
-              page: int, page_size: int) -> dict | None:
+              page: int, page_size: int, version: int | None = None,
+              versions: bool = False) -> dict | None:
     """GET /read/:type — the generic typed read, symmetric to kb-write.py's
     /write/:type (CASE-683). Every `--filter k=v` becomes an eq-match on data.k, so
     a type's identity fields filter for free. Returns the gateway payload, or None
-    if the type/route is absent."""
+    if the type/route is absent.
+
+    `version` reads that earlier version and `versions` lists them (CASE-1645); for
+    both the filters must match exactly one document, and the gateway refuses
+    otherwise (404 none, 409 several, with the candidates)."""
     params: dict[str, str] = {"page": str(page), "page_size": str(min(page_size, 100))}
     if namespace:
         params["namespace"] = namespace
+    if version is not None:
+        params["version"] = str(version)
+    if versions:
+        params["versions"] = "1"
     for f in filters or []:
         if "=" not in f:
             print(f"ERROR: --filter must be key=value (got: {f!r})", file=sys.stderr)
             sys.exit(2)
         k, v = f.split("=", 1)
         params[k.strip()] = v
-    return gw_get(f"/read/{urllib.parse.quote(type_, safe='')}?" + urllib.parse.urlencode(params))
+    # A version read's 404 carries the reason (no such document, no such version),
+    # which the caller must see rather than "type not readable".
+    return gw_get(f"/read/{urllib.parse.quote(type_, safe='')}?" + urllib.parse.urlencode(params),
+                  refuse_404=version is not None or versions)
+
+
+def _format_versions(payload: dict) -> str:
+    rows = payload.get("versions") or []
+    extra = [k for k in ("synced_from_sha",) if any(k in r for r in rows)]
+    out = [f"{payload.get('type')} {payload.get('document_id')} — current version "
+           f"{payload.get('current_version')}, {len(rows)} listed"
+           + (" (newest only; older versions left out)" if payload.get("truncated") else ""), ""]
+    out.append("| version | updated | by |" + "".join(f" {k} |" for k in extra))
+    out.append("|---|---|---|" + "---|" * len(extra))
+    for r in rows:
+        out.append(f"| {r.get('version')} | {str(r.get('updated_at') or '')[:19]} | {r.get('updated_by') or ''} |"
+                   + "".join(f" {(r.get(k) or '—')[:12]} |" for k in extra))
+    return "\n".join(out) + "\n"
 
 
 def _parse_frontmatter():
@@ -833,6 +859,10 @@ def main() -> None:
     read_sp.add_argument("--page", type=int, default=1, help="page number (default 1)")
     read_sp.add_argument("--page-size", dest="page_size", type=int, default=50,
                          help="rows per page (default 50, cap 100)")
+    read_sp.add_argument("--version", type=int, metavar="N",
+                         help="read version N of the one document the filters match (CASE-1645)")
+    read_sp.add_argument("--versions", action="store_true",
+                         help="list the versions of the one document the filters match")
     read_sp.add_argument("--format", choices=["table", "json"], default="table")
 
     drift_sp = sub.add_parser("drift", help="compare a repository's DOCUMENT copies (PAPER-<n>) "
@@ -946,12 +976,24 @@ def main() -> None:
             sys.exit(0)
 
         elif args.mode == "read":
-            payload = read_type(args.type_, args.filter, args.namespace, args.page, args.page_size)
+            if args.version is not None and args.versions:
+                print("ERROR: --version and --versions are alternatives", file=sys.stderr)
+                sys.exit(2)
+            try:
+                payload = read_type(args.type_, args.filter, args.namespace, args.page, args.page_size,
+                                    version=args.version, versions=args.versions)
+            except GatewayRefusal as e:
+                # The gateway answered and said no: no such document or version, or the
+                # filters match several (it names them). Not a transport failure.
+                print(f"ERROR: {e}", file=sys.stderr)
+                sys.exit(1)
             if payload is None:
                 print(f"type {args.type_!r} not readable in kb (unknown type or no route)", file=sys.stderr)
                 sys.exit(1)
             if args.format == "json":
                 sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+            elif args.versions:
+                sys.stdout.write(_format_versions(payload))
             else:
                 sys.stdout.write(_format_read_table(payload))
             sys.exit(0)
