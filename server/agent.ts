@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url'
 import { resolveWipKey } from './lib/wip-key.js'
 import { backoffMs, errorStatus, retryDecision } from './lib/agent-retry.js'
 import { runAgentLoop } from './lib/agent-loop.js'
+import { modelIdentityLine } from './lib/model-identity.js'
 import {
   anthropicProvider, openAICompatibleProvider, probeProvider, PROVIDERS,
   type Message, type Provider, type ProviderName, type ToolSpec,
@@ -437,7 +438,8 @@ export async function ask(
   try {
     const { answer, toolCalls } = await runAgentLoop({
       provider: buildProvider(llm.settings, llm.key),
-      system: systemPrompt,
+      // Which model this is: the model cannot know, and the configuration does.
+      system: `${systemPrompt}\n\n${modelIdentityLine(llm.settings)}`,
       tools: mcpTools,
       history: session.messages,
       maxTurns: e.MAX_TURNS,

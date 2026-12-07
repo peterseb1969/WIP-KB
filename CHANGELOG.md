@@ -3,6 +3,15 @@
 Human-readable evolution (one entry per logical change, not per commit). Older work
 than 2026-06-21 is in git history and DESIGN.md's Phase notes.
 
+## 2026-12-07 — The askBar knows which model it is
+
+- **Fixed:** asked which model it is, the askBar's model guessed. Qwen4 behind an
+  OpenAI-compatible endpoint called itself Claude, and also denied being Qwen. The
+  system prompt now ends with a line naming the configured model
+  (`server/lib/model-identity.ts`), built from the same settings that choose it, so it
+  follows a switch on Settings.
+- **Tests:** `server/lib/model-identity.test.ts`.
+
 ## 2026-12-07 — The document strip has Back and Top at its left edge
 
 - **Changed:** the strip that names a document once its header has scrolled away now
