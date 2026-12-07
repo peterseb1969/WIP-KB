@@ -494,7 +494,7 @@ export default function DocPage() {
 
   return (
     <>
-      <DocIdentityStrip headerRef={headerRef} handle={handle} title={displayTitle} documentId={id} />
+      <DocIdentityStrip headerRef={headerRef} handle={handle} title={displayTitle} documentId={id} onBack={goBack} />
       {hasGraph && (
         <RelationshipGraph
           selfId={id}

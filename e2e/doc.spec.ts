@@ -41,6 +41,40 @@ test('the identity strip jumps back to the top', async ({ page }) => {
   await expect(strip).toBeHidden()
 })
 
+test('the identity strip starts with Back, then Top, then the handle', async ({ page }) => {
+  await page.goto(`doc/${doc.document_id}`, { waitUntil: 'networkidle' })
+  await expect(page.locator('h1').first()).toBeVisible()
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+  const strip = page.getByRole('region', { name: 'Current document' })
+  await expect(strip).toBeVisible()
+  const names = await strip.getByRole('button').evaluateAll(bs => bs.map(b => b.getAttribute('aria-label')))
+  expect(names.slice(0, 2)).toEqual(['Back', 'Jump to top'])
+  const back = await strip.getByRole('button', { name: 'Back' }).boundingBox()
+  const handle = await strip.getByText(doc.data.case_number != null ? `CASE-${doc.data.case_number}` : 'CASE_RECORD', { exact: true }).boundingBox()
+  expect(back!.x).toBeLessThan(handle!.x)
+})
+
+test('the identity strip goes back to the page the document was opened from', async ({ page }) => {
+  const terms = searchTermsFrom(doc.data.title ?? '')
+  test.skip(!terms, 'the case title has no searchable words')
+  await page.goto(`search?q=${encodeURIComponent(terms)}`, { waitUntil: 'networkidle' })
+  await page.locator(`main a[href$="/doc/${doc.document_id}"]`).first().click()
+  await expect(page.locator('h1').first()).toBeVisible()
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+  const strip = page.getByRole('region', { name: 'Current document' })
+  await strip.getByRole('button', { name: 'Back' }).click()
+  await expect(page).toHaveURL(/\/search\?q=/)
+})
+
+test('the identity strip goes to the start page from a document opened by link', async ({ page, baseURL }) => {
+  await page.goto(`doc/${doc.document_id}`, { waitUntil: 'networkidle' })
+  await expect(page.locator('h1').first()).toBeVisible()
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+  const strip = page.getByRole('region', { name: 'Current document' })
+  await strip.getByRole('button', { name: 'Back' }).click()
+  await expect(page).toHaveURL(new URL('.', baseURL!).href)
+})
+
 test('a search for words of its title lists the case', async ({ page }) => {
   const terms = searchTermsFrom(doc.data.title ?? '')
   test.skip(!terms, 'the case title has no searchable words')

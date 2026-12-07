@@ -3,6 +3,15 @@
 Human-readable evolution (one entry per logical change, not per commit). Older work
 than 2026-06-21 is in git history and DESIGN.md's Phase notes.
 
+## 2026-12-07 — The document strip has Back and Top at its left edge
+
+- **Changed:** the strip that names a document once its header has scrolled away now
+  starts with a **Back** button, then **Top**, then the handle, title and document ID.
+  Top moved from the right edge, so both buttons sit where the header's own Back is.
+  Back does what the header's does: the previous page, or the start page for a
+  document opened by link.
+- **Tests:** `e2e/doc.spec.ts` checks the order and both ways Back can go.
+
 ## 2026-12-06 — The askBar answers through Anthropic or any OpenAI-compatible model (CASE-1655)
 
 - **Added:** the askBar can run on any OpenAI-compatible endpoint with tool calls
