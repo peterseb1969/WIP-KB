@@ -60,8 +60,15 @@ test('the identity strip goes back to the page the document was opened from', as
   await page.goto(`search?q=${encodeURIComponent(terms)}`, { waitUntil: 'networkidle' })
   await page.locator(`main a[href$="/doc/${doc.document_id}"]`).first().click()
   await expect(page.locator('h1').first()).toBeVisible()
-  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+  // An in-app click has no page load to wait for, and the case keeps growing as
+  // its thread and relationships arrive: one scroll made too early leaves the
+  // header in view. Settle, then scroll until the strip shows.
+  await page.waitForLoadState('networkidle')
   const strip = page.getByRole('region', { name: 'Current document' })
+  await expect(async () => {
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+    await expect(strip).toBeVisible({ timeout: 1000 })
+  }).toPass({ timeout: 15_000 })
   await strip.getByRole('button', { name: 'Back' }).click()
   await expect(page).toHaveURL(/\/search\?q=/)
 })
